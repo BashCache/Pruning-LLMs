@@ -1,0 +1,164 @@
+# core/base_pruner.py
+
+import logging
+from abc import ABC, abstractmethod
+from typing import Dict, Any, List, Tuple, TYPE_CHECKING
+
+import torch
+import torch.nn as nn
+
+from config.base_config import PruningConfig
+
+if TYPE_CHECKING:
+    from strategies.base_strategy import BaseSparsityStrategy
+
+logger = logging.getLogger(__name__)
+
+
+class BasePruner(ABC):
+    """
+    Abstract base class for all pruning methods.
+
+    Pipeline call order (enforced by PruningPipeline):
+        prepare()
+            -> collect(calibration_loader)
+                -> compute_scores()
+                    -> apply_pruning(scores, strategy)
+                        -> post_process()
+                            -> cleanup()
+
+    Subclasses override ONLY the methods that differ from the default.
+    """
+
+    def __init__(self, model: nn.Module, config: PruningConfig):
+        self.model  = model
+        self.config = config
+        self.device = config.device
+        self.state : Dict[str, Any] = {}
+
+    # ------------------------------------------------------------------ #
+    #  Step 1 – Prepare                                                    #
+    # ------------------------------------------------------------------ #
+    def prepare(self) -> None:
+        """
+        Method-specific model preparation before calibration.
+        Default: eval mode, freeze all parameters.
+        Override when gradients or other setup is needed (e.g. LLM-Pruner).
+        """
+        self.model.eval()
+        for p in self.model.parameters():
+            p.requires_grad_(False)
+
+    # ------------------------------------------------------------------ #
+    #  Step 2 – Collect  (MUST override)                                  #
+    # ------------------------------------------------------------------ #
+    @abstractmethod
+    def collect(self, calibration_loader) -> None:
+        """
+        Run forward (and optionally backward) passes over calibration data.
+        Store anything needed for scoring in self.state.
+
+        Examples
+        --------
+        Wanda      : input activations  -> self.state["act_norms"]
+        SparseGPT  : Hessians           -> self.state["hessians"]
+        LLM-Pruner : gradients          -> self.state["importance"]
+        SliceGPT   : covariance mats    -> self.state["covariances"]
+        """
+        ...
+
+    # ------------------------------------------------------------------ #
+    #  Step 3 – Compute scores  (MUST override)                           #
+    # ------------------------------------------------------------------ #
+    @abstractmethod
+    def compute_scores(self) -> Dict[str, torch.Tensor]:
+        """
+        Use self.state to produce per-weight importance scores.
+
+        Returns
+        -------
+        Dict[layer_name -> score tensor]
+            Score tensor must have the same shape as the corresponding weight.
+            Higher score  =  more important  =  keep.
+        """
+        ...
+
+    # ------------------------------------------------------------------ #
+    #  Step 4 – Apply pruning                                             #
+    #  Default: mask-and-zero.  Override for weight reconstruction        #
+    #  (SparseGPT) or dimension slicing (SliceGPT).                      #
+    # ------------------------------------------------------------------ #
+    def apply_pruning(
+        self,
+        scores  : Dict[str, torch.Tensor],
+        strategy: "BaseSparsityStrategy",
+    ) -> None:
+        """
+        Default implementation: compute binary mask via strategy, zero weights.
+        """
+        for name, module in self._get_prunable_layers():
+            if name not in scores:
+                logger.warning(f"No score found for layer '{name}'. Skipping.")
+                continue
+            mask = strategy.compute_mask(scores[name], name)
+            self._apply_mask(module, mask)
+            achieved = 1.0 - mask.float().mean().item()
+            logger.debug(f"  {name}: sparsity = {achieved:.2%}")
+
+    # ------------------------------------------------------------------ #
+    #  Step 5 – Post-process                                              #
+    # ------------------------------------------------------------------ #
+    def post_process(self) -> None:
+        """
+        Optional model repair after pruning.
+        Examples: bias correction, layer-norm rescaling (SliceGPT).
+        No-op by default.
+        """
+        pass
+
+    # ------------------------------------------------------------------ #
+    #  Step 6 – Cleanup                                                   #
+    # ------------------------------------------------------------------ #
+    def cleanup(self) -> None:
+        """Remove hooks, clear state, free GPU memory."""
+        self.state.clear()
+        torch.cuda.empty_cache()
+        logger.debug("Pruner state cleared.")
+
+    # ------------------------------------------------------------------ #
+    #  Shared helpers (available to all subclasses)                       #
+    # ------------------------------------------------------------------ #
+    def _get_prunable_layers(self) -> List[Tuple[str, nn.Module]]:
+        """
+        Return (name, module) pairs that are candidates for pruning,
+        respecting config.layers_to_prune and config.layers_to_skip.
+        """
+        prunable = []
+        for name, module in self.model.named_modules():
+            if not isinstance(module, (nn.Linear, nn.Conv2d)):
+                continue
+            if self.config.layers_to_skip and any(
+                skip in name for skip in self.config.layers_to_skip
+            ):
+                continue
+            if self.config.layers_to_prune and not any(
+                target in name for target in self.config.layers_to_prune
+            ):
+                continue
+            prunable.append((name, module))
+        return prunable
+
+    def _apply_mask(self, module: nn.Module, mask: torch.Tensor) -> None:
+        """Apply boolean keep-mask to module weight in-place."""
+        with torch.no_grad():
+            module.weight.data *= mask.to(
+                device=module.weight.device,
+                dtype=module.weight.dtype,
+            )
+
+    def _layer_sparsity(self, layer_name: str) -> float:
+        """Resolve the target sparsity for a given layer."""
+        cfg = self.config.sparsity
+        if cfg.scope == cfg.scope.LAYERWISE_CUSTOM:
+            return cfg.layer_sparsity_map.get(layer_name, cfg.target_sparsity)
+        return cfg.target_sparsity
