@@ -21,6 +21,88 @@ class Serializer:
             json.dump(clean, f, indent=2)
         logger.info(f"Results saved to {path}")
 
+        # Also emit a human-readable markdown summary
+        Serializer._save_markdown_summary(clean, output_dir)
+
+    @staticmethod
+    def _save_markdown_summary(results: Dict[str, Any], output_dir: str) -> None:
+        """Write a markdown comparison table for baseline vs pruned."""
+        md_path = os.path.join(output_dir, "pruning_summary.md")
+        lines = ["# Pruning Summary\n"]
+
+        # Measurement context
+        ctx = results.get("measurement_context", {})
+        if ctx:
+            lines.append("## Measurement Context\n")
+            lines.append("| Field | Value |")
+            lines.append("|-------|-------|")
+            for k, v in ctx.items():
+                if isinstance(v, dict):
+                    v = ", ".join(f"{dk}={dv}" for dk, dv in v.items())
+                lines.append(f"| {k} | {v} |")
+            lines.append("")
+
+        baseline = results.get("baseline", {})
+        pruned   = results.get("pruned",   {})
+
+        # Quality metrics
+        lines.append("## Quality Metrics\n")
+        lines.append("| Metric | Baseline | Pruned | Delta |")
+        lines.append("|--------|----------|--------|-------|")
+        for key in baseline:
+            b = baseline[key]
+            if isinstance(b, dict) or b is None:
+                continue
+            if key not in pruned:
+                continue
+            p = pruned[key]
+            if not isinstance(p, (int, float)):
+                continue
+            d = p - b if isinstance(b, (int, float)) else ""
+            lines.append(f"| {key} | {b:.4f} | {p:.4f} | {d:+.4f} |" if isinstance(d, float) else f"| {key} | {b} | {p} | {d} |")
+        lines.append("")
+
+        # Efficiency metrics
+        be = baseline.get("efficiency", {})
+        pe = pruned.get("efficiency", {})
+        if be and pe:
+            lines.append("## Efficiency Metrics\n")
+            lines.append("| Metric | Baseline | Pruned | Delta |")
+            lines.append("|--------|----------|--------|-------|")
+            for key in be:
+                b = be[key]
+                if isinstance(b, dict) or b is None:
+                    continue
+                if key not in pe:
+                    continue
+                p = pe[key]
+                if not isinstance(p, (int, float)):
+                    continue
+                d = p - b if isinstance(b, (int, float)) else ""
+                lines.append(f"| {key} | {b:.4f} | {p:.4f} | {d:+.4f} |" if isinstance(d, float) else f"| {key} | {b} | {p} | {d} |")
+            lines.append("")
+
+        # Sparsity metrics
+        sp = pruned.get("sparsity", {})
+        if sp:
+            lines.append("## Sparsity Metrics (Pruned)\n")
+            lines.append("| Metric | Value |")
+            lines.append("|--------|-------|")
+            for k, v in sp.items():
+                if isinstance(v, dict):
+                    continue
+                if k == "global":
+                    lines.append(f"| {k} | {v:.4%} |" if isinstance(v, float) else f"| {k} | {v} |")
+                elif isinstance(v, float):
+                    lines.append(f"| {k} | {v:.4f} |")
+                elif v is not None:
+                    lines.append(f"| {k} | {v} |")
+            lines.append("")
+
+        with open(md_path, "w") as f:
+            f.write("\n".join(lines))
+        logger.info(f"Markdown summary saved to {md_path}")
+
     @staticmethod
     def _clean(obj):
         if isinstance(obj, dict):

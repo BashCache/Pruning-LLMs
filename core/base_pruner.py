@@ -151,10 +151,16 @@ class BasePruner(ABC):
     def _apply_mask(self, module: nn.Module, mask: torch.Tensor) -> None:
         """Apply boolean keep-mask to module weight in-place."""
         with torch.no_grad():
-            module.weight.data *= mask.to(
-                device=module.weight.device,
-                dtype=module.weight.dtype,
-            )
+            W = module.weight.data
+            if W.device.type == "meta":
+                # Can't prune meta device weights directly; skip
+                logger.debug(f"  Skipping meta device weight for {module}")
+                return
+            # Compute on CPU to avoid GPU OOM, then copy back
+            W_cpu = W.detach().cpu()
+            mask_cpu = mask.detach().cpu().to(dtype=W_cpu.dtype)
+            W_cpu *= mask_cpu
+            module.weight.data = W_cpu.to(device=W.device, dtype=W.dtype)
 
     def _layer_sparsity(self, layer_name: str) -> float:
         """Resolve the target sparsity for a given layer."""

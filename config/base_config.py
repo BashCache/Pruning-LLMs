@@ -40,6 +40,16 @@ class EvalConfig:
     batch_size: int     = 8
 
 @dataclass
+class EfficiencyConfig:
+    seq_len             : int  = 512
+    batch_size          : int  = 1
+    warmup              : int  = 5
+    repeats             : int  = 10
+    generate_new_tokens : int  = 32
+    measure_generate    : bool = True
+    measure_prefill     : bool = True
+
+@dataclass
 class PruningConfig:
     # Required
     method              : str = "wanda"
@@ -49,6 +59,7 @@ class PruningConfig:
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
     sparsity   : SparsityConfig    = field(default_factory=SparsityConfig)
     eval       : EvalConfig        = field(default_factory=EvalConfig)
+    efficiency : EfficiencyConfig  = field(default_factory=EfficiencyConfig)
 
     # Layer selection
     layers_to_prune: List[str] = field(default_factory=list)   # empty = all

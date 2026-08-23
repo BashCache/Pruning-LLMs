@@ -396,6 +396,11 @@ def parse_args():
         action="store_true",
         help="Skip the cuSPARSELt variant even if available.",
     )
+    p.add_argument(
+        "--json_out",
+        default=None,
+        help="Optional path to dump results as JSON.",
+    )
     return p.parse_args()
 
 
@@ -517,8 +522,32 @@ def main():
     # ── Print final table ────────────────────────────────────────────────── #
     print_results(all_results, cfg)
 
-    # ── Print final table ────────────────────────────────────────────────── #
-    print_results(all_results, cfg)
+    # ── Optional JSON export ─────────────────────────────────────────────── #
+    if args.json_out:
+        import json as _json
+        export = {}
+        for name, r in all_results.items():
+            export[name] = {
+                "mean_ms"       : r.mean_ms,
+                "p50_ms"        : r.p50_ms,
+                "p95_ms"        : r.p95_ms,
+                "p99_ms"        : r.p99_ms,
+                "throughput_tps": r.throughput_tps,
+                "n_batches"     : r.n_batches,
+                "total_tokens"  : r.total_tokens,
+            }
+        export["_config"] = {
+            "dataset"   : cfg.dataset,
+            "n_samples" : cfg.n_samples,
+            "seq_len"   : cfg.seq_len,
+            "batch_size": cfg.batch_size,
+            "dtype"     : cfg.dtype,
+            "device"    : cfg.device,
+            "gpu_name"  : torch.cuda.get_device_name(0) if torch.cuda.is_available() else "N/A",
+        }
+        with open(args.json_out, "w") as f:
+            _json.dump(export, f, indent=2)
+        logger.info(f"JSON results saved to {args.json_out}")
 
 
 if __name__ == "__main__":

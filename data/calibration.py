@@ -35,8 +35,12 @@ class TokenizedDataset(Dataset):
 
 def _load_wikitext2(num_samples: int, seq_len: int, tokenizer, seed: int):
     # Load train and test datasets
-    traindata = load_dataset('wikitext', 'wikitext-2-raw-v1', split='train')
-    testdata = load_dataset('wikitext', 'wikitext-2-raw-v1', split='test')
+    try:
+        traindata = load_dataset('Salesforce/wikitext', 'wikitext-2-raw-v1', split='train')
+        testdata = load_dataset('Salesforce/wikitext', 'wikitext-2-raw-v1', split='test')
+    except Exception:
+        traindata = load_dataset('wikitext', 'wikitext-2-raw-v1', split='train')
+        testdata = load_dataset('wikitext', 'wikitext-2-raw-v1', split='test')
 
     # Encode datasets
     trainenc = tokenizer(" ".join(traindata['text']), return_tensors='pt')
@@ -57,24 +61,40 @@ def _load_wikitext2(num_samples: int, seq_len: int, tokenizer, seed: int):
 
 def _load_c4(num_samples: int, seq_len: int, tokenizer, seed: int):
     # Load train and validation datasets
-    traindata = load_dataset(
-        'json', 
-        data_files={'train': 'hf://datasets/allenai/c4/en/c4-train.00000-of-01024.json.gz'}, 
-        split='train'
-    )
-    valdata = load_dataset(
-        'json', 
-        data_files={'validation': 'hf://datasets/allenai/c4/en/c4-validation.00000-of-00008.json.gz'}, 
-        split='validation'
-    )
+    train_texts = []
+    val_texts = []
+    try:
+        traindata = load_dataset('allenai/c4', 'en', split='train', streaming=True)
+        for i, item in enumerate(traindata):
+            if i >= max(num_samples * 3, 20):
+                break
+            train_texts.append(item['text'])
+        valdata = load_dataset('allenai/c4', 'en', split='validation', streaming=True)
+        for i, item in enumerate(valdata):
+            if i >= 100:
+                break
+            val_texts.append(item['text'])
+    except Exception:
+        traindata = load_dataset(
+            'json',
+            data_files={'train': 'hf://datasets/allenai/c4/en/c4-train.00000-of-01024.json.gz'},
+            split='train'
+        )
+        valdata = load_dataset(
+            'json',
+            data_files={'validation': 'hf://datasets/allenai/c4/en/c4-validation.00000-of-00008.json.gz'},
+            split='validation'
+        )
+        train_texts = traindata['text']
+        val_texts = valdata['text']
 
     # Generate samples from training set
     random.seed(seed)
     trainloader = []
     for _ in range(num_samples):
         while True:
-            i = random.randint(0, len(traindata) - 1)
-            trainenc = tokenizer(traindata[i]['text'], return_tensors='pt')
+            i = random.randint(0, len(train_texts) - 1)
+            trainenc = tokenizer(train_texts[i], return_tensors='pt')
             if trainenc.input_ids.shape[1] > seq_len:
                 break
         i = random.randint(0, trainenc.input_ids.shape[1] - seq_len - 1)
@@ -85,7 +105,7 @@ def _load_c4(num_samples: int, seq_len: int, tokenizer, seed: int):
         trainloader.append((inp, tar))
 
     # Prepare validation dataset
-    valenc = tokenizer(' '.join(valdata[:1100]['text']), return_tensors='pt')
+    valenc = tokenizer(' '.join(val_texts[:100]), return_tensors='pt')
     valenc = valenc.input_ids[:, :(256 * seq_len)]
     valenc = TokenizerWrapper(valenc)
 

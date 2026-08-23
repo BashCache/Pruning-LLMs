@@ -69,18 +69,42 @@ class Evaluator:
             logger.warning(f"Not enough tokens in {dataset_name} for sequence length {seq_len}.")
             return float("nan")
 
+        # Limit number of eval samples for memory-constrained setups
+        max_eval_samples = self.config.eval.batch_size if self.config.eval.batch_size > 0 else nsamples
+        if nsamples > max_eval_samples:
+            nsamples = max_eval_samples
+        logger.info(f"  Evaluating {nsamples} samples (seq_len={seq_len})")
+
         self.model.eval()
         total_loss = 0.0
         total_tokens = 0
+        is_llada = "llada" in type(self.model).__name__.lower() or \
+                    "llada" in getattr(getattr(self.model, "config", None), "model_type", "").lower()
+        is_illada = "illada" in type(self.model).__name__.lower() or \
+                    "illada" in getattr(getattr(self.model, "config", None), "model_type", "").lower()
 
         with torch.no_grad():
             for i in range(nsamples):
-                ids = test_ids[:, (i * seq_len):((i + 1) * seq_len)].to(self.device)   # (1, seq_len)
-                out = self.model(ids, labels=ids)
-                # out.loss is mean CE over non-padding tokens
+                ids = test_ids[:, (i * seq_len):((i + 1) * seq_len)].to(self.device)
+                # Don't pass labels — compute loss on CPU to avoid GPU OOM
+                # from the huge logits tensor (seq_len × vocab_size)
+                logits = self.model(ids).logits
+                # Move logits and labels to CPU for loss computation
+                logits = logits.float().cpu()
+                labels = ids.cpu()
+                shift_logits = logits[:, :-1, :].contiguous()
+                shift_labels = labels[:, 1:].contiguous()
+                loss_fct = torch.nn.CrossEntropyLoss()
+                loss = loss_fct(
+                    shift_logits.reshape(-1, shift_logits.size(-1)),
+                    shift_labels.reshape(-1),
+                )
                 tokens_in_sample = ids.shape[1] - 1
-                total_loss += out.loss.item() * tokens_in_sample
+                total_loss += loss.item() * tokens_in_sample
                 total_tokens += tokens_in_sample
+                del logits, shift_logits, shift_labels, loss
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
         if total_tokens == 0:
             return float("nan")

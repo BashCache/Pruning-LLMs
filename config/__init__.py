@@ -3,6 +3,7 @@ from config.base_config import (
     CalibrationConfig,
     SparsityConfig,
     EvalConfig,
+    EfficiencyConfig,
     SparsityType,
     SparsityScope,
 )
@@ -12,6 +13,7 @@ __all__ = [
     "CalibrationConfig",
     "SparsityConfig",
     "EvalConfig",
+    "EfficiencyConfig",
     "SparsityType",
     "SparsityScope",
 ]

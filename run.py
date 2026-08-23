@@ -4,6 +4,7 @@ from config.base_config import (
     CalibrationConfig,
     SparsityConfig,
     EvalConfig,
+    EfficiencyConfig,
     SparsityType,
     SparsityScope,
 )
@@ -59,9 +60,20 @@ def parse_args():
     )
     p.add_argument(
         "--eval_tasks",
-        nargs="+",
+        nargs="*",
         default=["piqa", "hellaswag"],
     )
+    p.add_argument("--eval_seq_len", type=int, default=2048, help="Sequence length for perplexity evaluation")
+    p.add_argument("--eval_samples", type=int, default=10, help="Max number of eval samples for perplexity")
+
+    # Efficiency measurement
+    p.add_argument("--eff_seq_len",     type=int, default=512,  help="Sequence length for efficiency measurement")
+    p.add_argument("--eff_batch_size",  type=int, default=1,    help="Batch size for efficiency measurement")
+    p.add_argument("--eff_warmup",      type=int, default=5,    help="Warmup forward passes before timing")
+    p.add_argument("--eff_repeats",     type=int, default=10,   help="Timed repeats for latency measurement")
+    p.add_argument("--eff_generate_tokens", type=int, default=32, help="New tokens to generate for generate-mode latency")
+    p.add_argument("--no_generate",     action="store_true", help="Skip generate-mode latency measurement")
+    p.add_argument("--no_prefill",      action="store_true", help="Skip prefill-mode latency measurement")
 
     # Misc
     p.add_argument("--seed",        type=int,  default=42)
@@ -70,10 +82,38 @@ def parse_args():
     p.add_argument("--log_level",   default="INFO")
     p.add_argument("--log_file",    default=None)
 
+    # Method kwargs (pass-through to pruner)
+    p.add_argument("--method_kwargs", nargs="*", default=[], help="key=value pairs for method-specific config")
+    p.add_argument("--load_8bit", action="store_true", help="Load model in 8-bit (for low VRAM)")
+
     return p.parse_args()
 
 
+def _parse_method_kwargs(pairs):
+    kwargs = {}
+    for pair in pairs:
+        if "=" not in pair:
+            continue
+        k, v = pair.split("=", 1)
+        v = v.strip()
+        if v.lower() in ("true", "false"):
+            kwargs[k.strip()] = v.lower() == "true"
+        else:
+            try:
+                kwargs[k.strip()] = int(v)
+            except ValueError:
+                try:
+                    kwargs[k.strip()] = float(v)
+                except ValueError:
+                    kwargs[k.strip()] = v
+    return kwargs
+
+
 def build_config(args) -> PruningConfig:
+    method_kwargs = _parse_method_kwargs(args.method_kwargs)
+    if args.load_8bit:
+        method_kwargs["load_8bit"] = True
+
     return PruningConfig(
         method             = args.method,
         model_name_or_path = args.model,
@@ -83,6 +123,7 @@ def build_config(args) -> PruningConfig:
         output_dir         = args.output_dir,
         save_model         = not args.no_save,
         save_sparse        = args.save_sparse,
+        method_kwargs      = method_kwargs,
 
         calibration = CalibrationConfig(
             dataset     = args.cal_dataset,
@@ -100,8 +141,20 @@ def build_config(args) -> PruningConfig:
         ),
 
         eval = EvalConfig(
-            datasets = args.eval_datasets,
-            tasks    = args.eval_tasks,
+            datasets   = args.eval_datasets,
+            tasks      = args.eval_tasks,
+            seq_len    = args.eval_seq_len,
+            batch_size = args.eval_samples,
+        ),
+
+        efficiency = EfficiencyConfig(
+            seq_len             = args.eff_seq_len,
+            batch_size          = args.eff_batch_size,
+            warmup              = args.eff_warmup,
+            repeats             = args.eff_repeats,
+            generate_new_tokens = args.eff_generate_tokens,
+            measure_generate    = not args.no_generate,
+            measure_prefill     = not args.no_prefill,
         ),
     )
 
