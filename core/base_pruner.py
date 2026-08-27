@@ -137,6 +137,13 @@ class BasePruner(ABC):
         for name, module in self.model.named_modules():
             if not isinstance(module, (nn.Linear, nn.Conv2d)):
                 continue
+            if "lm_head" in name or "embed" in name:
+                continue
+            # Skip vocabulary projection layers (e.g. LLaDA output head has out_features=126464)
+            if hasattr(module, "out_features") and module.out_features > 16384:
+                continue
+            if hasattr(module, "in_features") and module.in_features > 16384:
+                continue
             if self.config.layers_to_skip and any(
                 skip in name for skip in self.config.layers_to_skip
             ):

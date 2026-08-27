@@ -6,22 +6,22 @@ from strategies.base_strategy import BaseSparsityStrategy
 
 class StructuredStrategy(BaseSparsityStrategy):
     """
-    Prune entire rows (output neurons) or columns (input neurons).
-    config.sparsity.structured_dim = 0 -> prune rows  (output features)
-    config.sparsity.structured_dim = 1 -> prune cols  (input  features)
+    Structured 1D Neuron / Channel Sparsity Strategy.
+    Computes a 1D binary mask for intermediate neurons/features.
     """
 
     def compute_mask(self, score: torch.Tensor, layer_name: str) -> torch.Tensor:
         sparsity = self._get_sparsity(layer_name)
-        dim      = self.config.sparsity.structured_dim
-        reduce_dim  = 1 - dim
-        row_scores  = score.mean(dim=reduce_dim)
 
-        k         = max(1, int(row_scores.numel() * sparsity))
-        threshold = row_scores.kthvalue(k).values
-        row_mask  = row_scores > threshold
-
-        if dim == 0:
-            return row_mask.unsqueeze(1).expand_as(score)
+        if score.dim() == 2:
+            dim_scores = score.mean(dim=1)
         else:
-            return row_mask.unsqueeze(0).expand_as(score)
+            dim_scores = score
+
+        k         = max(1, int(dim_scores.numel() * sparsity))
+        threshold = dim_scores.kthvalue(k).values
+        mask_1d   = dim_scores > threshold
+
+        if score.dim() == 2:
+            return mask_1d.unsqueeze(1).expand_as(score)
+        return mask_1d
