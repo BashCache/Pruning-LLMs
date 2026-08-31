@@ -526,7 +526,7 @@ class KFACOBDDiffusionPruner(BasePruner):
         if self.score_dir is not None and not self.skip_viz:
             os.makedirs(self.score_dir, exist_ok=True)
 
-            store_path = os.path.join(self.score_dir, "pruning_scores.pkl")
+            store_path = os.path.join(self.score_dir, "pruning_scores_INVERSE.pkl")
             self.score_store.save(store_path)
             logger.info(f"  [KFACOBDDiff] Score store saved: {store_path}")
 
@@ -592,12 +592,13 @@ class KFACOBDDiffusionPruner(BasePruner):
                         if avg_up_score.shape == avg_down_score.shape:
                             # Combined 1D score for intermediate neurons
                             coupled_score = 0.5 * (avg_up_score + avg_down_score)
-                            d_ff = coupled_score.numel()
-
+                            d_ff           = coupled_score.numel()
                             layer_sparsity = self._layer_sparsity(up_layers[0][0])
-                            k = max(1, int(math.ceil(d_ff * layer_sparsity)))
-                            threshold = coupled_score.kthvalue(k).values
-                            mask_1d = coupled_score > threshold   # (d_ff,) keep mask
+                            k              = max(1, int(math.ceil(d_ff * layer_sparsity)))
+                            keep_count = max(1, d_ff - k)
+                            top_idx    = torch.topk(coupled_score, k=keep_count, largest=True).indices
+                            mask_1d    = torch.zeros(d_ff, dtype=torch.bool, device=coupled_score.device)
+                            mask_1d[top_idx] = True   # (d_ff,) keep mask
 
                             # Apply to up-projections (rows)
                             for u_name, u_module in up_layers:
