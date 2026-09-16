@@ -375,20 +375,20 @@ For block 17:
 - consensus predicted damage fraction: 0.015690;
 - mean-Fisher predicted damage fraction: 0.015515.
 
-### First consensus causal result completed
+### Consensus causal result across three C4 texts
 
-On held-out C4 validation stream row 0:
+| Candidate | Mean NLL delta | Mean KL | Mean JS | Mean max-logit delta | Flip-rate sum |
+|---|---:|---:|---:|---:|---:|
+| Consensus Fisher | +0.011513 | 0.000812979 | 0.000204814 | 0.364483 | 0.09375 |
+| Mean Fisher | +0.018507 | 0.000840946 | 0.000211656 | 0.400877 | 0.09375 |
+| Magnitude | +0.005576 | 0.001351893 | 0.000337022 | 0.668839 | 0.09375 |
+| Random | +0.027778 | 0.003804919 | 0.000966676 | 0.787500 | 0.12500 |
 
-| Candidate | NLL delta | KL | JS | Top-1 flip | Top-5 Jaccard | Max-logit delta |
-|---|---:|---:|---:|---:|---:|---:|
-| Consensus Fisher | +0.007052 | 0.0004003 | 0.0001004 | 0.03125 | 0.9792 | 0.4501 |
-| Mean Fisher | +0.013586 | 0.0005460 | 0.0001363 | 0.03125 | 0.9688 | 0.5142 |
-| Magnitude | +0.030981 | 0.0013278 | 0.0003330 | 0.03125 | 0.9375 | 0.7732 |
-| Random | +0.047072 | 0.0080809 | 0.0020699 | 0.09375 | 0.8854 | 1.1097 |
+Relative to mean Fisher, consensus reduces mean NLL delta by 37.79%, KL by 3.33%, JS by 3.23%, and maximum-logit shift by 9.08%; top-1 flip totals are equal. Consensus has lower NLL than mean Fisher on all three texts and lower KL/JS on two of three. On the third text, consensus KL is 0.001465 versus 0.001220 for mean Fisher.
 
-On this first text, consensus Fisher improves over mean Fisher on NLL, KL, JS, top-5 overlap, and maximum logit shift. Its KL is 26.68% below mean Fisher, 69.85% below magnitude, and 95.05% below random. This is one text only and is not yet an aggregate conclusion.
+Relative to magnitude, consensus lowers aggregate KL by 39.86%, JS by 39.23%, and maximum-logit shift by 45.51%, but magnitude has the lower mean signed NLL delta. Magnitude also has slightly lower KL on the third text. Consensus therefore modestly improves mean Fisher on average and substantially improves distribution preservation over magnitude/random, but it still does not pass a complete quality gate.
 
-Consensus C4 rows 1 and 2 remain to be run before deciding whether the consensus rule improves the earlier 5% result.
+All three dense replay differences are exactly zero. Artifacts are under `findings/results/mlp_causal_micro/consensus_block17/aggregate/`.
 
 ## 12. Current supported pruning policy
 
@@ -408,7 +408,7 @@ Consensus C4 rows 1 and 2 remain to be run before deciding whether the consensus
 The work has not established that:
 
 - 5% block-17 pruning is quality-safe;
-- consensus Fisher improves mean Fisher on more than one held-out text;
+- the modest aggregate consensus improvement generalizes beyond block 17 or the three current texts;
 - blocks 15–19 all behave like block 17;
 - a multi-block or whole-model mask is safe;
 - dynamic timestep masks improve quality or runtime;
@@ -419,11 +419,11 @@ The work has not established that:
 
 ## 14. Immediate next experiments
 
-1. Finish consensus-Fisher versus mean-Fisher/magnitude/random on C4 rows 1 and 2.
-2. Aggregate NLL, KL, JS, flips, top-k overlap, entropy, and max-logit changes.
-3. Test another stable block before generalizing block 17.
-4. Increase held-out C4 texts to estimate NLL uncertainty.
-5. If consensus passes, test a small multi-block consensus mask while blocks 5–9 remain protected.
+1. Test another temporally stable block before generalizing block 17.
+2. Increase held-out C4 texts and corruption seeds to estimate NLL uncertainty.
+3. Recompute and test consensus independently in every candidate block; do not transfer block-17 indices or reliability.
+4. If consensus continues to pass, test a small multi-block mask while blocks 5–9 remain protected.
+5. Add masked-diffusion generation evaluation before permanent pruning.
 6. Only then physically slice coupled tensors and measure checkpoint size, VRAM, latency, and throughput.
 
 ## 15. Reproducible artifacts
@@ -457,6 +457,9 @@ The work has not established that:
 - `findings/results/mlp_causal_micro/consensus_block17/diagnostics.json`
 - `findings/results/mlp_causal_micro/consensus_block17/block17_consensus_s5_plan.json`
 - `findings/results/mlp_causal_micro/consensus_block17/c4_val0/`
+- `findings/results/mlp_causal_micro/consensus_block17/c4_val1/`
+- `findings/results/mlp_causal_micro/consensus_block17/c4_val2/`
+- `findings/results/mlp_causal_micro/consensus_block17/aggregate/`
 
 ## 16. Verification status
 

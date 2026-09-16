@@ -1,0 +1,340 @@
+{
+  "model_dir": "/home/vanshnawander/ANLP/Pruning-LLMs/models/LLaDA-8B-Instruct",
+  "checkpoint_index_total_size": 16031162368,
+  "plan_file": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/results/mlp_causal_micro/consensus_block17/block17_consensus_s5_plan.json",
+  "plan_format_version": 1,
+  "plan_preparation": {
+    "blocks": [
+      17
+    ],
+    "group_size": 614,
+    "seed": 1234,
+    "energy_chunk_rows": 128,
+    "robust_score": "0.75*rank(mean_damage)+0.25*Q0.90(timestep_rank)",
+    "consensus": {
+      "block": 17,
+      "channels": 12288,
+      "group_size": 614,
+      "screen_fraction": 0.2,
+      "screen_count": 2458,
+      "temporal_frequency_threshold": 0.9,
+      "risk_lambda": 0.25,
+      "primary_label": "independent_2048_256steps",
+      "capture_count": 3,
+      "unanimous_count": 2116,
+      "persistent_count": 1169,
+      "robust_bottom_count": 2458,
+      "eligible_count": 1144,
+      "eligible_fraction": 0.0930989608168602,
+      "selected_count": 614,
+      "selected_fraction": 0.049967447916666664,
+      "selected_vs_mean_fisher_overlap": 555,
+      "selected_predicted_damage_fraction": 0.01568969253003737,
+      "sources": [
+        {
+          "label": "independent_1024",
+          "compact_path": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/results/mlp_causal_micro/consensus_block17/independent_1024.pt",
+          "source": "/home/vanshnawander/ANLP/Pruning-20260826T143804Z-1-001/Pruning/independent-sampling/c4-128-1024-instruct/pruning_scores.pkl",
+          "source_size": 227118579,
+          "timesteps": 32,
+          "saved_vs_raw_sum_spearman": 0.9999999999870649,
+          "saved_vs_raw_sum_cosine": 0.9999999999999973
+        },
+        {
+          "label": "independent_2048",
+          "compact_path": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/results/mlp_causal_micro/consensus_block17/independent_2048.pt",
+          "source": "/home/vanshnawander/ANLP/Pruning-20260826T143804Z-1-001/Pruning/independent-sampling/c4-128-2048-instruct/pruning_scores.pkl",
+          "source_size": 227118579,
+          "timesteps": 32,
+          "saved_vs_raw_sum_spearman": 0.9999999999935327,
+          "saved_vs_raw_sum_cosine": 0.9999999999999989
+        },
+        {
+          "label": "independent_2048_256steps",
+          "compact_path": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/results/mlp_causal_micro/consensus_block17/independent_2048_256steps.pt",
+          "source": "/home/vanshnawander/ANLP/Pruning-timestep-256/c4-2048-256-timesteps-instruct/pruning_scores.pkl",
+          "source_size": 447314604,
+          "timesteps": 64,
+          "saved_vs_raw_sum_spearman": 0.999411313945875,
+          "saved_vs_raw_sum_cosine": 0.9995990159036447
+        }
+      ]
+    },
+    "candidate_names": [
+      "fisher_low",
+      "fisher_mid",
+      "fisher_high",
+      "robust_low",
+      "magnitude_low",
+      "random",
+      "consensus_fisher"
+    ]
+  },
+  "score_file_size": 447314604,
+  "preparation_process_separate": true,
+  "hf_device_map": {
+    "model.transformer.wte": "disk",
+    "model.transformer.blocks.0": "disk",
+    "model.transformer.blocks.1": "disk",
+    "model.transformer.blocks.2": "disk",
+    "model.transformer.blocks.3": "disk",
+    "model.transformer.blocks.4": "disk",
+    "model.transformer.blocks.5": "disk",
+    "model.transformer.blocks.6": "disk",
+    "model.transformer.blocks.7": "disk",
+    "model.transformer.blocks.8": "disk",
+    "model.transformer.blocks.9": "disk",
+    "model.transformer.blocks.10": "disk",
+    "model.transformer.blocks.11": "disk",
+    "model.transformer.blocks.12": "disk",
+    "model.transformer.blocks.13": "disk",
+    "model.transformer.blocks.14": "disk",
+    "model.transformer.blocks.15": "disk",
+    "model.transformer.blocks.16": "disk",
+    "model.transformer.blocks.17": "disk",
+    "model.transformer.blocks.18": "disk",
+    "model.transformer.blocks.19": "disk",
+    "model.transformer.blocks.20": "disk",
+    "model.transformer.blocks.21": "disk",
+    "model.transformer.blocks.22": "disk",
+    "model.transformer.blocks.23": "disk",
+    "model.transformer.blocks.24": "disk",
+    "model.transformer.blocks.25": "disk",
+    "model.transformer.blocks.26": "disk",
+    "model.transformer.blocks.27": "disk",
+    "model.transformer.blocks.28": "disk",
+    "model.transformer.blocks.29": "disk",
+    "model.transformer.blocks.30": "disk",
+    "model.transformer.blocks.31": "disk",
+    "model.transformer.ln_f": "cuda:0",
+    "model.transformer.ff_out": "disk"
+  },
+  "model_config": {
+    "architectures": [
+      "LLaDAModelLM"
+    ],
+    "d_model": 4096,
+    "mlp_hidden_size": 12288,
+    "n_heads": 32,
+    "n_layers": 32,
+    "mask_token_id": 126336
+  },
+  "loading": {
+    "mode": "checkpoint_native_bf16_streaming",
+    "execution_device": "cuda:0",
+    "model_load_seconds": 5.071801772000981,
+    "model_load_max_rss_mb": 1032.484375,
+    "offload_index_entries": 290,
+    "resident_parameter_names": [
+      "model.transformer.ln_f.weight"
+    ],
+    "checkpoint_shards_reused": true
+  },
+  "allocator_conf": "expandable_segments:True",
+  "config": {
+    "model_dir": "/home/vanshnawander/ANLP/Pruning-LLMs/models/LLaDA-8B-Instruct",
+    "scores": null,
+    "plan_file": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/results/mlp_causal_micro/consensus_block17/block17_consensus_s5_plan.json",
+    "prepare_only": false,
+    "blocks": [
+      17
+    ],
+    "seq_len": 64,
+    "text_file": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/inputs/c4_validation_stream_1.txt",
+    "mask_ratio": 0.5,
+    "group_size": 64,
+    "seed": 4242,
+    "candidates": [
+      "consensus_fisher",
+      "fisher_low",
+      "magnitude_low",
+      "random"
+    ],
+    "energy_chunk_rows": 128,
+    "execution_device": "cuda:0",
+    "offload_dir": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/offload/mlp_causal_micro",
+    "out_dir": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/results/mlp_causal_micro/consensus_block17/c4_val1"
+  },
+  "selected_candidates": [
+    "consensus_fisher",
+    "fisher_low",
+    "magnitude_low",
+    "random"
+  ],
+  "input_text": {
+    "source": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/inputs/c4_validation_stream_1.txt",
+    "sha256": "3690f59a81dbf3c9476bccaf7ef13358adddaab31a20049b919f83e68280b325",
+    "characters": 2001,
+    "add_special_tokens": false
+  },
+  "seq_len": 64,
+  "mask_ratio": 0.5,
+  "n_masked": 32,
+  "mask_positions": [
+    0,
+    1,
+    2,
+    7,
+    8,
+    10,
+    12,
+    13,
+    14,
+    15,
+    19,
+    22,
+    24,
+    28,
+    29,
+    30,
+    31,
+    32,
+    34,
+    35,
+    36,
+    37,
+    40,
+    41,
+    43,
+    46,
+    47,
+    49,
+    52,
+    53,
+    54,
+    60
+  ],
+  "mask_token_id": 126336,
+  "dense_metrics_identity": {
+    "dense_target_nll": 3.5837831497192383,
+    "ablated_target_nll": 3.5837831497192383,
+    "target_nll_delta": 0.0,
+    "diffusion_objective_delta": 0.0,
+    "kl_dense_to_ablated": 0.0,
+    "js_divergence": 4.09486737851239e-08,
+    "top1_flip_rate": 0.0,
+    "topk_jaccard": 1.0,
+    "top_k": 5,
+    "entropy_delta": 0.0,
+    "prob_delta_dense_top": 0.0,
+    "max_abs_logit_delta": 0.0
+  },
+  "dense_replay_max_abs_delta": 0.0,
+  "forward_stats": {
+    "dense": {
+      "seconds": 23.830722401000457,
+      "peak_gpu_allocated_mb": 2977.14111328125
+    },
+    "block17_consensus_fisher": {
+      "seconds": 21.253341909001392,
+      "peak_gpu_allocated_mb": 2977.14111328125
+    },
+    "block17_fisher_low": {
+      "seconds": 21.12641933299892,
+      "peak_gpu_allocated_mb": 2977.14111328125
+    },
+    "block17_magnitude_low": {
+      "seconds": 21.309979386000123,
+      "peak_gpu_allocated_mb": 2977.14111328125
+    },
+    "block17_random": {
+      "seconds": 21.517889601000206,
+      "peak_gpu_allocated_mb": 2977.14111328125
+    },
+    "dense_replay": {
+      "seconds": 21.073501398999724,
+      "peak_gpu_allocated_mb": 2977.14111328125
+    }
+  },
+  "process_max_rss_mb": 2022.6015625,
+  "interventions": [
+    {
+      "block": 17,
+      "candidate": "consensus_fisher",
+      "channel_count": 614,
+      "predicted_damage_sum": 1.1152380534348665e-07,
+      "predicted_damage_fraction": 0.01568969253003737,
+      "magnitude_energy_sum": 2554.82990671508,
+      "magnitude_energy_fraction": 0.050330389123574286,
+      "dense_target_nll": 3.5837831497192383,
+      "ablated_target_nll": 3.591053009033203,
+      "target_nll_delta": 0.007269859313964844,
+      "diffusion_objective_delta": 0.014539718627929688,
+      "kl_dense_to_ablated": 0.0005732161225751042,
+      "js_divergence": 0.00014335164451040328,
+      "top1_flip_rate": 0.03125,
+      "topk_jaccard": 1.0,
+      "top_k": 5,
+      "entropy_delta": 0.013465166091918945,
+      "prob_delta_dense_top": -0.0011736538726836443,
+      "max_abs_logit_delta": 0.27367687225341797,
+      "forward_seconds": 21.253341909001392
+    },
+    {
+      "block": 17,
+      "candidate": "fisher_low",
+      "channel_count": 614,
+      "predicted_damage_sum": 1.1028053210544346e-07,
+      "predicted_damage_fraction": 0.01551478301385253,
+      "magnitude_energy_sum": 2521.744162708521,
+      "magnitude_energy_fraction": 0.04967859685908096,
+      "dense_target_nll": 3.5837831497192383,
+      "ablated_target_nll": 3.6051340103149414,
+      "target_nll_delta": 0.021350860595703125,
+      "diffusion_objective_delta": 0.04270172119140625,
+      "kl_dense_to_ablated": 0.0007572994800284505,
+      "js_divergence": 0.00018988156807608902,
+      "top1_flip_rate": 0.03125,
+      "topk_jaccard": 0.9895833333333334,
+      "top_k": 5,
+      "entropy_delta": 0.020207643508911133,
+      "prob_delta_dense_top": -0.0019746122416108847,
+      "max_abs_logit_delta": 0.3299347162246704,
+      "forward_seconds": 21.12641933299892
+    },
+    {
+      "block": 17,
+      "candidate": "magnitude_low",
+      "channel_count": 614,
+      "predicted_damage_sum": 4.4329085908174253e-07,
+      "predicted_damage_fraction": 0.06236423926665146,
+      "magnitude_energy_sum": 1865.2133758533746,
+      "magnitude_energy_fraction": 0.03674487869366612,
+      "dense_target_nll": 3.5837831497192383,
+      "ablated_target_nll": 3.5803754329681396,
+      "target_nll_delta": -0.003407716751098633,
+      "diffusion_objective_delta": -0.006815433502197266,
+      "kl_dense_to_ablated": 0.0013325416948646307,
+      "js_divergence": 0.00033429302857257426,
+      "top1_flip_rate": 0.0625,
+      "topk_jaccard": 0.96875,
+      "top_k": 5,
+      "entropy_delta": 0.01537942886352539,
+      "prob_delta_dense_top": -0.0035462998785078526,
+      "max_abs_logit_delta": 0.5506439208984375,
+      "forward_seconds": 21.309979386000123
+    },
+    {
+      "block": 17,
+      "candidate": "random",
+      "channel_count": 614,
+      "predicted_damage_sum": 3.521088552988519e-07,
+      "predicted_damage_fraction": 0.04953632688310212,
+      "magnitude_energy_sum": 2540.110077112913,
+      "magnitude_energy_fraction": 0.050040407097858,
+      "dense_target_nll": 3.5837831497192383,
+      "ablated_target_nll": 3.5968077182769775,
+      "target_nll_delta": 0.013024568557739258,
+      "diffusion_objective_delta": 0.026049137115478516,
+      "kl_dense_to_ablated": 0.00210390193387866,
+      "js_divergence": 0.000520279398187995,
+      "top1_flip_rate": 0.03125,
+      "topk_jaccard": 0.9791666666666666,
+      "top_k": 5,
+      "entropy_delta": -0.01653742790222168,
+      "prob_delta_dense_top": 0.0038702741730958223,
+      "max_abs_logit_delta": 0.6653209924697876,
+      "forward_seconds": 21.517889601000206
+    }
+  ]
+}
