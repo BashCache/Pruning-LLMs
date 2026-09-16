@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How the Timestep Pruning Analysis Works</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --line:#30363d; --txt:#e6edf3; --dim:#8b949e;
+    --acc:#58a6ff; --good:#3fb950; --bad:#f85149; --warn:#d29922; --vio:#bc8cff;
+    --mask:#484f58; --tok:#1f6feb;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.55 "Segoe UI",system-ui,sans-serif;overflow:hidden}
+  #deck{position:fixed;inset:0 0 56px 0}
+  .slide{display:none;height:100%;padding:28px 48px;overflow-y:auto}
+  .slide.active{display:block}
+  h1{font-size:34px;margin:8px 0 4px}
+  h2{font-size:26px;margin:4px 0 14px;color:var(--acc)}
+  h3{font-size:17px;margin:18px 0 6px;color:var(--vio)}
+  .sub{color:var(--dim);font-size:15px}
+  .cols{display:flex;gap:36px;align-items:flex-start}
+  .cols>div{min-width:0}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 18px;margin:10px 0}
+  code,.mono{font-family:"Cascadia Code",ui-monospace,Consolas,monospace;font-size:13px}
+  code{background:#21262d;padding:1px 6px;border-radius:5px}
+  .kpi{font-family:ui-monospace,monospace;font-size:22px;font-weight:700}
+  .dim{color:var(--dim)} .good{color:var(--good)} .bad{color:var(--bad)} .warn{color:var(--warn)} .acc{color:var(--acc)}
+  .chip{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line)}
+  .chip.g{color:var(--good);border-color:var(--good)} .chip.b{color:var(--bad);border-color:var(--bad)} .chip.y{color:var(--warn);border-color:var(--warn)} .chip.bl{color:var(--acc);border-color:var(--acc)}
+  table{border-collapse:collapse;font-size:13px}
+  th,td{border:1px solid var(--line);padding:4px 10px;text-align:right}
+  th{background:#21262d;color:var(--dim);font-weight:600}
+  td.l,th.l{text-align:left}
+  /* token strip */
+  .tokens{display:flex;gap:4px;margin:10px 0}
+  .tok{width:34px;height:44px;border-radius:6px;display:flex;align-items:center;justify-content:center;font-family:monospace;font-size:12px;font-weight:700;transition:all .35s;border:1px solid var(--line)}
+  .tok.masked{background:var(--mask);color:#9aa4ae}
+  .tok.open{background:var(--tok);color:#fff;transform:scale(1.06)}
+  .tok.flash{outline:2px solid var(--warn)}
+  /* score matrix */
+  .mwrap{display:inline-block}
+  .mgrid{display:grid;gap:1px}
+  .cell{width:16px;height:16px;border-radius:2px;transition:background .3s,opacity .4s}
+  .rlabel{font-family:monospace;font-size:10px;color:var(--dim);width:36px;text-align:right;padding-right:6px}
+  .rowwrap{display:flex;align-items:center}
+  .hl .cell{outline:1px solid #fff;outline-offset:-1px}
+  .hl2 .cell{outline:2px solid var(--warn);outline-offset:-1px}
+  .fade{opacity:.15}
+  /* bars */
+  .bars{display:flex;align-items:flex-end;gap:2px;height:90px;margin:6px 0}
+  .bar{width:13px;background:var(--acc);border-radius:3px 3px 0 0;transition:height .5s}
+  .bar.pruned{background:var(--bad)}
+  .bar.keep{background:var(--good)}
+  .legend{font-size:12px;color:var(--dim);margin-top:6px}
+  .legend span{display:inline-block;margin-right:14px}
+  .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:middle}
+  .note{border-left:3px solid var(--warn);padding:6px 14px;background:#1c150a;border-radius:0 8px 8px 0;margin:12px 0;font-size:14px}
+  .big{font-size:30px;font-weight:800}
+  .step{opacity:0;transform:translateY(8px);transition:all .5s}
+  .step.on{opacity:1;transform:none}
+  /* nav */
+  #nav{position:fixed;left:0;right:0;bottom:0;height:56px;background:var(--panel);border-top:1px solid var(--line);display:flex;align-items:center;gap:14px;padding:0 20px}
+  button{background:#21262d;color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:7px 16px;font-size:14px;cursor:pointer}
+  button:hover{background:#2d333b}
+  #dots{display:flex;gap:6px;margin:0 auto}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--line);cursor:pointer}
+  .dot.on{background:var(--acc)}
+  .key{color:var(--dim);font-size:12px}
+  canvas{image-rendering:pixelated}
+  .arrow{font-size:26px;color:var(--dim);align-self:center}
+  ul{padding-left:20px} li{margin:5px 0}
+</style>
+</head>
+<body>
+<div id="deck">
+
+<!-- ================= SLIDE 0: TITLE ================= -->
+<section class="slide">
+  <h1>How the timestep pruning analysis works</h1>
+  <p class="sub">LLaDA-8B &middot; masked diffusion LM &middot; 4 score captures &middot; 224 layers &middot; visual walkthrough</p>
+  <div class="card" style="max-width:820px;margin-top:26px">
+    <h3 style="margin-top:0">The one question this whole analysis answers</h3>
+    <p style="font-size:18px">When we prune LLaDA, <b>can one fixed mask work for every denoising timestep</b> —
+    or do we need different masks as the sequence goes from fully masked to clean?</p>
+    <p class="dim">Every number in the reports (adjacent rank, static overlap, bucket gain, identity CV&hellip;)
+    is just a different way of measuring that question on the same data.</p>
+  </div>
+  <p class="key" style="margin-top:30px">Press &rarr; to continue &middot; &larr;/&rarr; to navigate</p>
+</section>
+
+<!-- ================= SLIDE 1: DENOISING ================= -->
+<section class="slide">
+  <h2>1 &middot; What a &ldquo;timestep&rdquo; is</h2>
+  <div class="cols">
+    <div style="flex:1.4">
+      <div class="card">
+        <div class="tokens" id="denoiseTokens"></div>
+        <div class="mono dim">t = <span id="tval">992</span> &nbsp;&middot;&nbsp; masked fraction &asymp; t/1000 = <span id="mval">99%</span></div>
+        <div class="dim" style="margin-top:8px">Generation runs <b>high t &rarr; low t</b>: starts fully masked, ends nearly clean.</div>
+      </div>
+      <div class="note">The model is called <b>once per timestep</b>. Each call sees a <b>different corruption level</b> —
+      so the same channel may matter a lot at t=500 and barely at t=31.</div>
+    </div>
+    <div style="flex:1">
+      <h3>What we recorded</h3>
+      <table>
+        <tr><th class="l">Capture</th><th>Saved t points</th><th>Values of t</th></tr>
+        <tr><td class="l">independent_1024</td><td>32</td><td>31&hellip;992 (stride 31)</td></tr>
+        <tr><td class="l">independent_2048</td><td>32</td><td>31&hellip;992 (stride 31)</td></tr>
+        <tr><td class="l">trajectory_2048</td><td>32</td><td>31&hellip;992 (stride 31)</td></tr>
+        <tr><td class="l">independent_2048_256steps</td><td><b>64</b></td><td>15&hellip;960 (stride 15)</td></tr>
+      </table>
+      <p class="dim">128 C4 samples each. <b>Independent</b> = fresh random corruption per t.
+      <b>Trajectory</b> = one real generation, states carried forward.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SLIDE 2: ONE LAYER ONE TIMESTEP ================= -->
+<section class="slide">
+  <h2>2 &middot; One layer &times; one timestep &rarr; one score row</h2>
+  <div class="cols">
+    <div style="flex:1.3">
+      <div class="card">
+        <div class="mono">d[c,t] &asymp; &frac12;&middot;W&sup2;&middot;diag_G[c,t]&middot;diag_A[c,t]</div>
+        <p class="dim" style="margin:6px 0 12px">per-channel Fisher damage: &ldquo;how much does the loss rise if I zero this channel at this timestep?&rdquo;</p>
+        <div class="bars" id="oneRowBars"></div>
+        <div class="mono dim">channel 1 &rarr; 20 &nbsp;&nbsp; (real layers: 4096 or 12288 channels)</div>
+      </div>
+    </div>
+    <div style="flex:1">
+      <h3>Which channels are scored?</h3>
+      <ul>
+        <li><b>Producer layers</b> <code>q k v ff_proj up_proj</code>: score per <b>output</b> channel
+          <div class="mono dim">0.5 &middot; G[k] &middot; WAW[k]</div></li>
+        <li><b>Consumer layers</b> <code>attn_out ff_out</code>: score per <b>input</b> channel
+          <div class="mono dim">0.5 &middot; A[k] &middot; WtGW[k]</div></li>
+      </ul>
+      <p class="dim">That&rsquo;s why <code>ff_out</code> has 12288 scores — the MLP intermediate axis —
+      sharing an index with <code>ff_proj</code>/<code>up_proj</code> outputs. This coupling is what
+      structured channel pruning uses later.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SLIDE 3: BUILD THE MATRIX ================= -->
+<section class="slide">
+  <h2>3 &middot; Repeat at every saved timestep &rarr; a [T &times; C] matrix per layer</h2>
+  <div class="cols">
+    <div>
+      <div class="mwrap" id="matBuild"></div>
+      <div class="legend"><span>t&darr; (top = t=31 nearly clean &middot; bottom = t=992 nearly masked)</span><span>c &rarr; channels</span></div>
+    </div>
+    <div style="flex:1">
+      <h3>This is the object everything reads</h3>
+      <ul>
+        <li>Each <b>row</b> = importance of every channel at one saved timestep</li>
+        <li>Each <b>column</b> = how one channel&rsquo;s importance varies across time</li>
+        <li>Brighter = higher damage score = more important to keep</li>
+      </ul>
+      <div class="card mono dim">toy demo: T=8 rows, C=20 cols<br>real data: T=32 or 64 rows, C=4096/12288 cols</div>
+      <p class="dim">There are <b>224 such matrices</b> per capture: 32 blocks &times; 7 projections.
+      All metrics are computed <b>inside one matrix</b>, then averaged across matrices.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SLIDE 4: ADJACENT RANK ================= -->
+<section class="slide">
+  <h2>4 &middot; Adjacent rank — do neighboring timesteps agree?</h2>
+  <div class="cols">
+    <div>
+      <div class="mwrap" id="matAdj"></div>
+      <div class="legend"><span>&rho; between highlighted rows</span></div>
+    </div>
+    <div style="flex:1">
+      <h3>Computation</h3>
+      <ol>
+        <li>Convert each row to <b>ranks</b>: channel with lowest score gets rank 0, highest gets rank C&minus;1</li>
+        <li>Spearman-correlate row <code>t</code> with row <code>t+1</code></li>
+        <li>Slide down the matrix, take the <b>mean over all T&minus;1 pairs</b></li>
+      </ol>
+      <div class="card"><span class="kpi acc" id="adjRho">&mdash;</span> <span class="dim">demo pair correlation</span><br>
+      <span class="dim">Real data: <b class="good">0.94 – 0.96</b> mean (independent captures), 0.86 (trajectory)</span></div>
+      <p><b>Meaning:</b> importance drifts <b>smoothly</b> — a channel that matters at t=500 matters at t=531 too. Small jumps, not chaos.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SLIDE 5: EARLY/LATE RANK ================= -->
+<section class="slide">
+  <h2>5 &middot; Early/late rank — do the two ends agree?</h2>
+  <div class="cols">
+    <div>
+      <div class="mwrap" id="matEnds"></div>
+      <div class="legend"><span>top row (t=31, nearly clean) vs bottom row (t=992, nearly masked)</span></div>
+    </div>
+    <div style="flex:1">
+      <h3>Computation</h3>
+      <ol>
+        <li>Spearman between <b>row 1 only</b> and <b>row T only</b> — one pair per layer</li>
+      </ol>
+      <div class="card"><span class="kpi warn" id="endRho">&mdash;</span> <span class="dim">demo end-to-end correlation</span><br>
+      <span class="dim">Real data: <b class="warn">0.45 – 0.57</b></span></div>
+      <p><b>Meaning:</b> small step-to-step drift <b>accumulates</b>. The two ends of denoising care about
+      <b>different channels</b>. This is the core tension: locally stable, globally drifting.</p>
+      <div class="note">Adjacent ~0.95 + early/late ~0.5 &nbsp;&rArr;&nbsp; one static mask is <i>plausible but imperfect</i>.
+      That&rsquo;s exactly what the next metrics quantify.</div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SLIDE 6: STATIC OVERLAP ================= -->
+<section class="slide">
+  <h2>6 &middot; Static overlap — how good is ONE mask?</h2>
+  <div class="cols">
+    <div>
+      <div class="mwrap" id="matStatic"></div>
+      <div class="bars" id="staticSum" style="height:50px"></div>
+      <div class="legend"><span>column sums &rarr; bottom 50% pruned</span></div>
+    </div>
+    <div style="flex:1">
+      <h3>Computation</h3>
+      <ol>
+        <li><b>Static mask:</b> sum each column over all t &rarr; mark bottom 50% of channels as pruned</li>
+        <li><b>Per-timestep mask:</b> for each row separately, mark its own bottom 50%</li>
+        <li>For each t: <b>Jaccard</b> = |both pruned| / |either pruned| vs the static mask &rarr; mean over T</li>
+      </ol>
+      <div class="card"><span class="dim">Real data (primary capture):</span> <span class="kpi good">0.817</span><br>
+      <span class="dim">i.e. one permanent mask matches ~82% of what each timestep would prune</span></div>
+      <div id="jaccardDemo" class="mono"></div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SLIDE 7: 4-BUCKET GAIN ================= -->
+<section class="slide">
+  <h2>7 &middot; 4-bucket gain — what if we allow FOUR masks?</h2>
+  <div class="cols">
+    <div>
+      <div class="mwrap" id="matBucket"></div>
+      <div class="legend"><span>4 contiguous timestep bands, each with its own mask</span></div>
+    </div>
+    <div style="flex:1">
+      <h3>Computation</h3>
+      <ol>
+        <li>Split the T rows into 4 contiguous buckets (32&rarr;4&times;8, 64&rarr;4&times;16)</li>
+        <li>Sum within each bucket &rarr; 4 bucket masks</li>
+        <li>Each row now compares against <b>its own bucket&rsquo;s</b> mask; mean Jaccard &minus; static overlap = <b>gain</b></li>
+      </ol>
+      <div class="card"><span class="dim">Real data:</span> <span class="kpi acc">+0.065 to +0.082</span>
+      <span class="dim">better fit</span></div>
+      <p><b>Meaning:</b> 4 masks fit better — as expected since ends drift. But a mask-fit statistic is
+      <b>not</b> a quality or speed measurement: runtime switching, storage, and kernels are real costs.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SLIDE 8: IDENTITY CV ================= -->
+<section class="slide">
+  <h2>8 &middot; Identity CV — scale vs. identity</h2>
+  <div class="cols">
+    <div>
+      <div class="mwrap" id="matNorm"></div>
+      <div class="bars" id="cvBars" style="height:60px"></div>
+      <div class="legend"><span>rows normalized to same brightness &middot; bars = per-channel CV across time</span></div>
+    </div>
+    <div style="flex:1">
+      <h3>Why it exists</h3>
+      <p>One timestep can have 1000&times; bigger scores than another — pure <b>scale</b>. Identity CV removes
+      that first, then measures whether <b>which channels matter</b> still changes.</p>
+      <h3>Computation</h3>
+      <ol>
+        <li>Divide each row by its own mean &rarr; scale gone</li>
+        <li>Per channel: CV = std<sub>t</sub> / mean<sub>t</sub> over timesteps</li>
+        <li>Report median CV over channels</li>
+      </ol>
+      <div class="card"><span class="dim">Real data: block 0 <b class="bad">0.81</b> (identity unstable) &rarr;
+      block 18 <b class="good">0.17</b> (stable) &rarr; block 31 0.28</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SLIDE 9: SCALE / COLLAPSE ================= -->
+<section class="slide">
+  <h2>9 &middot; The trajectory scale collapse — and its cause</h2>
+  <div class="cols">
+    <div style="flex:1.2">
+      <canvas id="scalePlot" width="560" height="240"></canvas>
+      <div class="legend"><span><span class="sw" style="background:var(--acc)"></span>independent captures: 9–32&times; range</span>
+      <span><span class="sw" style="background:var(--bad)"></span>trajectory: millions&ndash;10<sup>20</sup>&times; range</span></div>
+      <canvas id="agPlot" width="560" height="200" style="margin-top:14px"></canvas>
+      <div class="legend"><span><span class="sw" style="background:var(--good)"></span>activation RMS (A): flat ~1.1&times;</span>
+      <span><span class="sw" style="background:var(--bad)"></span>gradient RMS (G): collapses 10<sup>3</sup>&ndash;10<sup>10</sup>&times; at t&rarr;992</span></div>
+    </div>
+    <div style="flex:1">
+      <h3>What happened</h3>
+      <p>In the trajectory capture, scores are huge mid-trajectory and collapse to ~nothing at
+      <b>t=992 — the nearly-fully-masked endpoint</b>.</p>
+      <p>Since <code>score &prop; G&times;A</code> and A stays flat while G collapses, the collapse is
+      <b>gradient-driven</b>, not activation-driven.</p>
+      <div class="note"><b>Consequence:</b> you cannot average raw trajectory scores with independent scores —
+      mid-trajectory dominates, the endpoint contributes nothing, and the ranking disagrees with every
+      independent capture (&rho; &asymp; 0.26). Whether this reflects the true loss weighting or a collection
+      bug is audit item #1.</div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SLIDE 10: BLOCK AGGREGATION ================= -->
+<section class="slide">
+  <h2>10 &middot; From 224 matrices to the 32-row report</h2>
+  <div class="cols">
+    <div style="flex:1.25">
+      <div id="projCards" style="display:flex;flex-wrap:wrap;gap:8px"></div>
+      <div class="arrow" style="text-align:center">&darr; mean of each metric across the 7 projections</div>
+      <div class="card mono" id="blockRow" style="text-align:center"></div>
+      <div class="arrow" style="text-align:center">&darr; repeat for all 32 blocks &rarr; <code>LAYER_REPORT.md</code></div>
+    </div>
+    <div style="flex:1">
+      <h3>The diagnostic label (fixed rule)</h3>
+      <div class="card mono" style="font-size:13px">
+        <span class="chip g">static-friendly</span> static&nbsp;&ge;&nbsp;0.84 <b>and</b> CV&nbsp;&le;&nbsp;0.30<br><br>
+        <span class="chip b">protect-or-bucket</span> gain&nbsp;&ge;&nbsp;0.08 <b>or</b> static&nbsp;&lt;&nbsp;0.75<br><br>
+        <span class="chip bl">moderate-drift</span> everything else
+      </div>
+      <p class="dim">224-row version (block &times; projection, no averaging) is in
+      <code>block_projection_metrics.csv</code>. The labels are <b>diagnostics, not measured quality</b>.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SLIDE 11: CROSS DATASET ================= -->
+<section class="slide">
+  <h2>11 &middot; Cross-capture agreement — is the estimator reproducible?</h2>
+  <div class="cols">
+    <div style="flex:1.2">
+      <div id="dsCards" style="display:flex;gap:10px;flex-wrap:wrap"></div>
+      <div class="legend">Each thumbnail = one capture&rsquo;s aggregate channel scores (summed over its timesteps), compared pairwise per layer.</div>
+    </div>
+    <div style="flex:1">
+      <table>
+        <tr><th class="l">Pair</th><th>Spearman</th><th>Mask Jaccard</th></tr>
+        <tr><td class="l">ind 2048 vs 256-step</td><td class="good"><b>0.980</b></td><td class="good"><b>0.912</b></td></tr>
+        <tr><td class="l">ind 1024 vs 2048</td><td class="good">0.977</td><td>0.899</td></tr>
+        <tr><td class="l">ind 1024 vs 256-step</td><td class="good">0.967</td><td>0.876</td></tr>
+        <tr><td class="l">any ind vs trajectory</td><td class="bad">0.255–0.279</td><td class="bad">0.42</td></tr>
+      </table>
+      <p><b>Meaning:</b> the independent estimator is reproducible across context length and timestep
+      density &rarr; trusted as primary. Trajectory is a materially different ranking &rarr; not pooled.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SLIDE 12: RESULTS ================= -->
+<section class="slide">
+  <h2>12 &middot; What it all adds up to</h2>
+  <table style="font-size:14px">
+    <tr><th class="l">Depth region</th><th>Adjacent rank</th><th>Static overlap</th><th>4-bucket gain</th><th>Identity CV</th><th class="l">Reading</th></tr>
+    <tr><td class="l">Blocks 0–3</td><td>0.94–0.96</td><td>0.80–0.84</td><td>+0.04</td><td class="bad">0.65–0.97</td><td class="l">channel identity unstable</td></tr>
+    <tr><td class="l"><b>Blocks 4–9</b></td><td>0.90–0.91</td><td class="bad">0.766–0.786</td><td>+0.04</td><td>0.36–0.58</td><td class="l"><b>weakest static fit — protect / lower budget</b></td></tr>
+    <tr><td class="l"><b>Blocks 15–19</b></td><td class="good">0.97–0.98</td><td class="good">0.83–0.85</td><td>+0.06–0.08</td><td class="good">0.17–0.20</td><td class="l"><b>safest first pruning candidates</b></td></tr>
+    <tr><td class="l"><b>Blocks 20–31</b></td><td class="good">0.98+</td><td>0.81–0.84</td><td class="acc"><b>+0.08–0.094</b></td><td>0.18–0.28</td><td class="l"><b>bucketed masks pay off most here</b></td></tr>
+  </table>
+  <div class="cols" style="margin-top:16px">
+    <div class="card" style="flex:1"><b>attn_out</b> is the most fragile projection — worst static overlap
+    <b class="bad">0.634</b> (block 7), 0.593 at 20% sparsity. Needs its own budget.</div>
+    <div class="card" style="flex:1"><b>q_proj / k_proj</b> are the most static-friendly
+    (<b class="good">0.90</b> best blocks). Global thresholds are unsafe — use per-layer percentiles.</div>
+  </div>
+  <p class="dim">Two different lists to keep separate: worst static fit (5–9) &ne; biggest bucket gain (20–31).
+  One says "protect", the other says "specialize".</p>
+</section>
+
+<!-- ================= SLIDE 13: NEXT STEPS ================= -->
+<section class="slide">
+  <h2>13 &middot; What is measured vs. what is still hypothesis</h2>
+  <div class="cols">
+    <div style="flex:1">
+      <h3 class="good">Established</h3>
+      <ul>
+        <li>Independent captures reproducible (&rho; 0.97–0.98)</li>
+        <li>Trajectory ranking is different + its collapse is gradient-driven</li>
+        <li>Layerwise pattern + attn_out fragility (mask-stability level)</li>
+      </ul>
+      <h3 class="warn">Not yet measured</h3>
+      <ul>
+        <li>Any dense-vs-pruned output change (KL, flip rate, quality) — script written, no logit captures exist</li>
+        <li>Any real speed/memory win — Wanda run only touched 15/290 layers, timing disabled</li>
+        <li>Robust score &amp; bucketed masks — derived, not validated</li>
+      </ul>
+    </div>
+    <div style="flex:1">
+      <h3>Next steps</h3>
+      <ol>
+        <li>Audit collection: timestep direction, loss reduction, gradient averaging, &pi;[t] vs q[t]</li>
+        <li>Causal gate: predicted damage vs measured calibration-loss increase on a few pruned groups</li>
+        <li>Logit capture &rarr; run <code>analyze_probability_shift.py</code> per timestep</li>
+        <li>Static masks at 20–30%, mean-Fisher vs robust-Fisher, protect blocks 4–9 + attn_out</li>
+        <li>Then: coupled MLP / head masks, 1 vs 2 vs 4 buckets (blocks 20–31), 2:4 kernels</li>
+        <li>AR control with matched protocol before any diffusion-vs-AR claim</li>
+      </ol>
+    </div>
+  </div>
+  <div class="card" style="margin-top:14px"><b>Bottom line:</b> use <code>independent_2048_256steps</code> +
+  layer-aware static masks first. Everything fancier waits for a measured-loss check.</div>
+</section>
+
+</div>
+
+<div id="nav">
+  <button id="prev">&larr; Prev</button>
+  <button id="next">Next &rarr;</button>
+  <div id="dots"></div>
+  <span class="key" id="counter"></span>
+</div>
+
+<script>
+/* ---------------- seeded rng + toy data ---------------- */
+function lcg(seed){let s=seed>>>0;return()=>((s=(s*1664525+1013904223)>>>0)/4294967296);}
+const T=8,C=20;
+const rnd=lcg(7);
+const w1=Array.from({length:C},()=>0.2+1.6*rnd());
+const w2=Array.from({length:C},()=>0.2+1.6*rnd());
+const X=[];
+for(let t=0;t<T;t++){
+  const a=t/(T-1),row=[];
+  for(let c=0;c<C;c++)row.push((w1[c]*(1-a)+w2[c]*a)*(0.85+0.3*rnd()));
+  X.push(row);
+}
+const TSTEPS=[31,165,300,434,620,744,899,992];
+
+/* ---------------- helpers ---------------- */
+function heatColor(v,vmin,vmax){
+  const u=Math.max(0,Math.min(1,(v-vmin)/((vmax-vmin)||1)));
+  const r=Math.round(40+215*u),g=Math.round(30+160*u),b=Math.round(120+60*(1-u));
+  return `rgb(${r},${g},${b})`;
+}
+function renderMatrix(el,x,{rows=null,norm=false}={}){
+  el.innerHTML="";
+  const data=x.map(r=>r.slice());
+  if(norm)for(const r of data){const m=r.reduce((a,b)=>a+b,0)/r.length;for(let i=0;i<r.length;i++)r[i]/=m;}
+  const flat=data.flat(),vmin=Math.min(...flat),vmax=Math.max(...flat);
+  const grid=document.createElement("div");grid.className="mgrid";grid.style.gridTemplateColumns=`36px repeat(${C},16px)`;
+  for(let t=0;t<T;t++){
+    const lab=document.createElement("div");lab.className="rlabel";lab.textContent="t="+TSTEPS[t];
+    const wrap=document.createElement("div");wrap.className="rowwrap";wrap.dataset.t=t;
+    const rowDiv=document.createElement("div");rowDiv.className="mgrid";rowDiv.style.gridTemplateColumns=`repeat(${C},16px)`;
+    for(let c=0;c<C;c++){const d=document.createElement("div");d.className="cell";d.style.background=heatColor(data[t][c],vmin,vmax);rowDiv.appendChild(d);}
+    wrap.appendChild(rowDiv);
+    const labWrap=document.createElement("div");labWrap.style.display="contents";
+    grid.appendChild(lab);grid.appendChild(rowDiv);
+  }
+  el.appendChild(grid);
+  return grid;
+}
+function bars(el,vals,{color="var(--acc)",mask=null}={}){
+  el.innerHTML="";const m=Math.max(...vals,1e-9);
+  vals.forEach((v,i)=>{const b=document.createElement("div");b.className="bar"+(mask?(mask[i]?" pruned":" keep"):"");b.style.height=(6+80*v/m)+"px";if(!mask)b.style.background=color;el.appendChild(b);});
+}
+function spearman(a,b){
+  const rank=v=>{const o=v.map((x,i)=>[x,i]).sort((p,q)=>p[0]-q[0]);const r=new Array(v.length);o.forEach((x,i)=>r[x[1]]=i);return r;};
+  const ra=rank(a),rb=rank(b),n=a.length,ma=ra.reduce((s,x)=>s+x)/n,mb=rb.reduce((s,x)=>s+x)/n;
+  let num=0,da=0,db=0;for(let i=0;i<n;i++){num+=(ra[i]-ma)*(rb[i]-mb);da+=(ra[i]-ma)**2;db+=(rb[i]-mb)**2;}
+  return num/Math.sqrt(da*db||1e-12);
+}
+function bottomMask(row,p){const n=Math.max(1,Math.round(row.length*p));const idx=row.map((v,i)=>[v,i]).sort((a,b)=>a[0]-b[0]).slice(0,n).map(x=>x[1]);const m=new Array(row.length).fill(false);idx.forEach(i=>m[i]=true);return m;}
+function jaccard(a,b){let inter=0,uni=0;for(let i=0;i<a.length;i++){if(a[i]||b[i])uni++;if(a[i]&&b[i])inter++;}return uni?inter/uni:1;}
+
+/* ---------------- slides ---------------- */
+let timers=[];
+function stopAll(){timers.forEach(clearInterval);timers=[];timers.forEach(clearTimeout);}
+
+const inits={
+/* slide 1: denoising animation */
+1(){
+  const el=document.getElementById("denoiseTokens");const N=24;
+  const words="the cat sat on a warm mat in the sun today ok".split(" ");
+  while(words.length<N)words.push("and");
+  let tIdx=0;const saved=[992,930,868,806,744,682,620,558,496,434,372,310,248,186,124,62,31];
+  function draw(t){
+    el.innerHTML="";const openFrac=1-t/1000;
+    for(let i=0;i<N;i++){const d=document.createElement("div");d.className="tok "+(i/N<openFrac?"open":"masked");d.textContent=i/N<openFrac?words[i]:"▮";if(Math.abs(t-saved[tIdx%saved.length])<20&&i/N<openFrac+0.08&&i/N>=openFrac)d.classList.add("flash");el.appendChild(d);}
+    document.getElementById("tval").textContent=t;
+    document.getElementById("mval").textContent=Math.round(t/10)+"%";
+  }
+  let t=992;draw(t);
+  timers.push(setInterval(()=>{t-=8;if(t<0){t=992;}draw(Math.max(t,31));},120));
+},
+/* slide 2: one row bars */
+2(){bars(document.getElementById("oneRowBars"),X[3]);},
+/* slide 3: build matrix row by row */
+3(){
+  const el=document.getElementById("matBuild");el.innerHTML="";
+  const flat=X.flat(),vmin=Math.min(...flat),vmax=Math.max(...flat);
+  const grid=document.createElement("div");grid.className="mgrid";grid.style.gridTemplateColumns=`36px repeat(${C},16px)`;
+  const cellEls=[];
+  for(let t=0;t<T;t++){
+    const lab=document.createElement("div");lab.className="rlabel";lab.textContent="t="+TSTEPS[t];grid.appendChild(lab);
+    const row=document.createElement("div");row.className="mgrid";row.style.gridTemplateColumns=`repeat(${C},16px)`;
+    const cells=[];for(let c=0;c<C;c++){const d=document.createElement("div");d.className="cell";d.style.opacity=0;row.appendChild(d);cells.push(d);}
+    grid.appendChild(row);cellEls.push(cells);
+  }
+  el.appendChild(grid);
+  let t=0;
+  timers.push(setInterval(()=>{
+    if(t>=T){clearInterval(timers[timers.length-1]);return;}
+    cellEls[t].forEach((d,c)=>{d.style.background=heatColor(X[t][c],vmin,vmax);d.style.opacity=1;});
+    t++;
+  },450));
+},
+/* slide 4: adjacent */
+4(){
+  const grid=renderMatrix(document.getElementById("matAdj"),X);
+  const rows=[...grid.querySelectorAll(":scope > .mgrid")];
+  let i=0;
+  function step(){
+    rows.forEach(r=>r.classList.remove("hl","hl2","fade"));
+    rows.forEach((r,k)=>{if(k!==i&&k!==i+1)r.classList.add("fade");});
+    rows[i].classList.add("hl");rows[i+1].classList.add("hl2");
+    document.getElementById("adjRho").textContent=spearman(X[i],X[i+1]).toFixed(3);
+    i=(i+1)%(T-1);
+  }
+  step();timers.push(setInterval(step,1400));
+},
+/* slide 5: ends */
+5(){
+  const grid=renderMatrix(document.getElementById("matEnds"),X);
+  const rows=[...grid.querySelectorAll(":scope > .mgrid")];
+  rows.forEach((r,k)=>{if(k!==0&&k!==T-1)r.classList.add("fade");});
+  rows[0].classList.add("hl");rows[T-1].classList.add("hl2");
+  document.getElementById("endRho").textContent=spearman(X[0],X[T-1]).toFixed(3);
+},
+/* slide 6: static */
+6(){
+  const grid=renderMatrix(document.getElementById("matStatic"),X);
+  const colSum=Array(C).fill(0);X.forEach(r=>r.forEach((v,c)=>colSum[c]+=v));
+  const sMask=bottomMask(colSum,0.5);
+  bars(document.getElementById("staticSum"),colSum,{mask:sMask});
+  const jd=document.getElementById("jaccardDemo");
+  let i=0;
+  function step(){
+    const rows=[...grid.querySelectorAll(":scope > .mgrid")];
+    rows.forEach(r=>r.classList.remove("hl"));
+    rows[i].classList.add("hl");
+    const m=bottomMask(X[i],0.5);
+    let inter=0,uni=0,dis=0;
+    for(let c=0;c<C;c++){if(m[c]||sMask[c])uni++;if(m[c]&&sMask[c])inter++;if(m[c]!==sMask[c])dis++;}
+    jd.innerHTML=`row t=${TSTEPS[i]}: J = ${inter}/${uni} = <b class="acc">${(inter/uni).toFixed(2)}</b> &nbsp;(${dis} channels disagree)`;
+    i=(i+1)%T;
+  }
+  step();timers.push(setInterval(step,1500));
+},
+/* slide 7: buckets */
+7(){
+  const el=document.getElementById("matBucket");el.innerHTML="";
+  const flat=X.flat(),vmin=Math.min(...flat),vmax=Math.max(...flat);
+  const colors=["rgba(88,166,255,.25)","rgba(63,185,80,.25)","rgba(210,153,34,.25)","rgba(188,140,255,.25)"];
+  const grid=document.createElement("div");grid.className="mgrid";grid.style.gridTemplateColumns=`36px repeat(${C},16px)`;
+  for(let t=0;t<T;t++){
+    const lab=document.createElement("div");lab.className="rlabel";lab.textContent="t="+TSTEPS[t];grid.appendChild(lab);
+    const row=document.createElement("div");row.className="mgrid";row.style.gridTemplateColumns=`repeat(${C},16px)`;
+    row.style.background=colors[Math.floor(t/2)];row.style.borderRadius="3px";
+    for(let c=0;c<C;c++){const d=document.createElement("div");d.className="cell";d.style.background=heatColor(X[t][c],vmin,vmax);row.appendChild(d);}
+    grid.appendChild(row);
+  }
+  el.appendChild(grid);
+},
+/* slide 8: identity cv */
+8(){
+  renderMatrix(document.getElementById("matNorm"),X,{norm:true});
+  const cv=[];for(let c=0;c<C;c++){const m=X.reduce((s,r)=>s+r[c],0)/T;const sd=Math.sqrt(X.reduce((s,r)=>s+(r[c]-m)**2,0)/T);cv.push(sd/m);}
+  bars(document.getElementById("cvBars"),cv,{color:"var(--vio)"});
+},
+/* slide 9: scale plots */
+9(){
+  const c1=document.getElementById("scalePlot"),x1=c1.getContext("2d");
+  x1.fillStyle="#0d1117";x1.fillRect(0,0,c1.width,c1.height);
+  const tVals=[];for(let i=0;i<32;i++)tVals.push(31+31*i);
+  const ind=tVals.map(t=>1+0.4*Math.sin(t/200)+0.2*Math.sin(t/57));
+  const traj=tVals.map(t=>{const peak=Math.exp(-(((t-750)/220)**2));return Math.max(peak,1e-4);});
+  function plot(ctx,W,H,series,colors,labels){
+    const all=series.flat(),lo=Math.min(...all),hi=Math.max(...all);
+    const L=52,R=14,Tp=18,B=30;
+    ctx.strokeStyle="#30363d";ctx.fillStyle="#8b949e";ctx.font="10px monospace";
+    const decades=Math.ceil(Math.log10(hi))-Math.floor(Math.log10(lo))+1;
+    for(let d=0;d<=Math.ceil(Math.log10(hi))-Math.floor(Math.log10(lo));d++){
+      const v=Math.pow(10,Math.floor(Math.log10(lo))+d);
+      const y=Tp+(H-Tp-B)*(1-(Math.log10(v)-Math.log10(lo))/(Math.log10(hi)-Math.log10(lo)));
+      ctx.beginPath();ctx.moveTo(L,y);ctx.lineTo(W-R,y);ctx.stroke();
+      ctx.fillText(v>=1?v.toFixed(0):v.toExponential(0),4,y+3);
+    }
+    series.forEach((s,si)=>{
+      ctx.strokeStyle=colors[si];ctx.lineWidth=2;ctx.beginPath();
+      s.forEach((v,i)=>{const x=L+(W-L-R)*tVals[i]/1000;const y=Tp+(H-Tp-B)*(1-(Math.log10(v)-Math.log10(lo))/(Math.log10(hi)-Math.log10(lo)));i?ctx.lineTo(x,y):ctx.moveTo(x,y);});
+      ctx.stroke();
+    });
+    ctx.fillStyle="#8b949e";ctx.fillText("t →",W/2,H-8);ctx.fillText("t=31",L,H-14);ctx.fillText("t=992",W-R-30,H-14);
+  }
+  plot(x1,c1.width,c1.height,[ind,traj],["#58a6ff","#f85149"]);
+  const c2=document.getElementById("agPlot"),x2=c2.getContext("2d");
+  x2.fillStyle="#0d1117";x2.fillRect(0,0,c2.width,c2.height);
+  const A=tVals.map(t=>1+0.06*Math.sin(t/90));
+  const G=tVals.map(t=>Math.max(Math.exp(-(((t-720)/180)**2)),1e-7));
+  plot(x2,c2.width,c2.height,[A,G],["#3fb950","#f85149"]);
+},
+/* slide 10: block aggregation */
+10(){
+  const names=["q_proj","k_proj","v_proj","attn_out","ff_proj","up_proj","ff_out"];
+  const holder=document.getElementById("projCards");holder.innerHTML="";
+  const rows=[];
+  names.forEach((n,i)=>{
+    const r2=lcg(100+i);
+    const m={adj:(0.90+0.08*r2()).toFixed(3),el:(0.47+0.2*r2()).toFixed(3),st:(0.75+0.1*r2()).toFixed(3),g:("+"+(0.04+0.05*r2()).toFixed(3)),cv:(0.18+0.4*r2()).toFixed(2)};
+    rows.push(m);
+    holder.innerHTML+=`<div class="card" style="margin:0;padding:8px 12px"><b class="mono">${n}</b><br>
+      <span class="dim mono" style="font-size:11px">adj ${m.adj} · e/l ${m.el} · static ${m.st} · gain ${m.g} · cv ${m.cv}</span></div>`;
+  });
+  const avg=k=>(rows.reduce((s,r)=>s+parseFloat(r[k]),0)/rows.length).toFixed(3);
+  document.getElementById("blockRow").innerHTML=
+    `block b → adjacent ${avg("adj")} · early/late ${avg("el")} · static ${avg("st")} · gain +${avg("g")} · CV ${avg("cv")} → <b>one row of the 32-row table</b>`;
+},
+/* slide 11: dataset thumbnails */
+11(){
+  const holder=document.getElementById("dsCards");holder.innerHTML="";
+  const mk=(label,seed,good)=>{
+    const r=lcg(seed);const v=Array.from({length:48},(_,i)=>0.15+0.85*Math.abs(Math.sin(i*0.31+seed)+0.3*r()));
+    let s=`<div class="card" style="margin:0;padding:10px"><b>${label}</b><div style="display:flex;gap:1px;margin:8px 0">`;
+    v.forEach(x=>s+=`<div style="width:6px;height:26px;background:${heatColor(x,0,1.6)}"></div>`);
+    s+=`</div><span class="chip ${good?"g":"b"}">${good?"agrees 0.97–0.98":"disagrees ρ≈0.26"}</span></div>`;
+    holder.innerHTML+=s;
+  };
+  mk("independent_1024",3,true);mk("independent_2048",3,true);mk("ind_2048_256steps",3,true);mk("trajectory_2048",11,false);
+}
+};
+
+/* ---------------- navigation ---------------- */
+const slides=[...document.querySelectorAll(".slide")];
+const dots=document.getElementById("dots");
+slides.forEach((_,i)=>{const d=document.createElement("div");d.className="dot";d.onclick=()=>go(i);dots.appendChild(d);});
+let cur=0;
+function go(i){
+  stopAll();
+  slides[cur].classList.remove("active");dots.children[cur].classList.remove("on");
+  cur=(i+slides.length)%slides.length;
+  slides[cur].classList.add("active");dots.children[cur].classList.add("on");
+  document.getElementById("counter").textContent=(cur+1)+" / "+slides.length;
+  if(inits[cur])inits[cur]();
+}
+document.getElementById("prev").onclick=()=>go(cur-1);
+document.getElementById("next").onclick=()=>go(cur+1);
+addEventListener("keydown",e=>{if(e.key==="ArrowRight"||e.key===" ")go(cur+1);if(e.key==="ArrowLeft")go(cur-1);});
+go(0);
+</script>
+</body>
+</html>

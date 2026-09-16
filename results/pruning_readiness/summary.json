@@ -1,0 +1,30 @@
+[
+  {
+    "sparsity": 0.2,
+    "layers": 224,
+    "independent_pair_spearman_mean": 0.974824587757343,
+    "independent_pair_mask_jaccard_mean": 0.8133104743857231,
+    "unanimous_prune_coverage": 0.8439203882508545,
+    "unanimous_keep_fraction": 0.767942155844399,
+    "temporal_prune_coverage_90": 0.484996063111982,
+    "temporal_prune_coverage_100": 0.1835799170704146,
+    "temporally_uncertain_fraction": 0.2146635510559593,
+    "mean_vs_robust_mask_jaccard": 0.9339013121456178,
+    "safe_core_fraction_of_layer": 0.09470912381740552,
+    "safe_core_coverage_of_target": 0.47358507542091755
+  },
+  {
+    "sparsity": 0.3,
+    "layers": 224,
+    "independent_pair_spearman_mean": 0.974824587757343,
+    "independent_pair_mask_jaccard_mean": 0.8466753679642988,
+    "unanimous_prune_coverage": 0.873732278552845,
+    "unanimous_keep_fraction": 0.6616061971123729,
+    "temporal_prune_coverage_90": 0.5657508175169371,
+    "temporal_prune_coverage_100": 0.2463543891536404,
+    "temporally_uncertain_fraction": 0.2667403449304402,
+    "mean_vs_robust_mask_jaccard": 0.9535127199434993,
+    "safe_core_fraction_of_layer": 0.1665431429365916,
+    "safe_core_coverage_of_target": 0.5551151583641059
+  }
+]

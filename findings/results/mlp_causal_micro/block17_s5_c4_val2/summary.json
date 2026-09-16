@@ -1,0 +1,254 @@
+{
+  "model_dir": "/home/vanshnawander/ANLP/Pruning-LLMs/models/LLaDA-8B-Instruct",
+  "checkpoint_index_total_size": 16031162368,
+  "plan_file": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/results/mlp_causal_micro/block17_plan_s5.json",
+  "plan_format_version": 1,
+  "plan_preparation": {
+    "blocks": [
+      17
+    ],
+    "group_size": 614,
+    "seed": 1234,
+    "energy_chunk_rows": 128,
+    "robust_score": "0.75*rank(mean_damage)+0.25*Q0.90(timestep_rank)"
+  },
+  "score_file_size": 447314604,
+  "preparation_process_separate": true,
+  "hf_device_map": {
+    "model.transformer.wte": "disk",
+    "model.transformer.blocks.0": "disk",
+    "model.transformer.blocks.1": "disk",
+    "model.transformer.blocks.2": "disk",
+    "model.transformer.blocks.3": "disk",
+    "model.transformer.blocks.4": "disk",
+    "model.transformer.blocks.5": "disk",
+    "model.transformer.blocks.6": "disk",
+    "model.transformer.blocks.7": "disk",
+    "model.transformer.blocks.8": "disk",
+    "model.transformer.blocks.9": "disk",
+    "model.transformer.blocks.10": "disk",
+    "model.transformer.blocks.11": "disk",
+    "model.transformer.blocks.12": "disk",
+    "model.transformer.blocks.13": "disk",
+    "model.transformer.blocks.14": "disk",
+    "model.transformer.blocks.15": "disk",
+    "model.transformer.blocks.16": "disk",
+    "model.transformer.blocks.17": "disk",
+    "model.transformer.blocks.18": "disk",
+    "model.transformer.blocks.19": "disk",
+    "model.transformer.blocks.20": "disk",
+    "model.transformer.blocks.21": "disk",
+    "model.transformer.blocks.22": "disk",
+    "model.transformer.blocks.23": "disk",
+    "model.transformer.blocks.24": "disk",
+    "model.transformer.blocks.25": "disk",
+    "model.transformer.blocks.26": "disk",
+    "model.transformer.blocks.27": "disk",
+    "model.transformer.blocks.28": "disk",
+    "model.transformer.blocks.29": "disk",
+    "model.transformer.blocks.30": "disk",
+    "model.transformer.blocks.31": "disk",
+    "model.transformer.ln_f": "cuda:0",
+    "model.transformer.ff_out": "disk"
+  },
+  "model_config": {
+    "architectures": [
+      "LLaDAModelLM"
+    ],
+    "d_model": 4096,
+    "mlp_hidden_size": 12288,
+    "n_heads": 32,
+    "n_layers": 32,
+    "mask_token_id": 126336
+  },
+  "loading": {
+    "mode": "checkpoint_native_bf16_streaming",
+    "execution_device": "cuda:0",
+    "model_load_seconds": 5.117520372999934,
+    "model_load_max_rss_mb": 1031.87890625,
+    "offload_index_entries": 290,
+    "resident_parameter_names": [
+      "model.transformer.ln_f.weight"
+    ],
+    "checkpoint_shards_reused": true
+  },
+  "allocator_conf": "expandable_segments:True",
+  "config": {
+    "model_dir": "/home/vanshnawander/ANLP/Pruning-LLMs/models/LLaDA-8B-Instruct",
+    "scores": null,
+    "plan_file": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/results/mlp_causal_micro/block17_plan_s5.json",
+    "prepare_only": false,
+    "blocks": [
+      17
+    ],
+    "seq_len": 64,
+    "text_file": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/inputs/c4_validation_stream_2.txt",
+    "mask_ratio": 0.5,
+    "group_size": 64,
+    "seed": 4242,
+    "candidates": [
+      "fisher_low",
+      "magnitude_low",
+      "random"
+    ],
+    "energy_chunk_rows": 128,
+    "execution_device": "cuda:0",
+    "offload_dir": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/offload/mlp_causal_micro",
+    "out_dir": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/results/mlp_causal_micro/block17_s5_c4_val2"
+  },
+  "selected_candidates": [
+    "fisher_low",
+    "magnitude_low",
+    "random"
+  ],
+  "input_text": {
+    "source": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/inputs/c4_validation_stream_2.txt",
+    "sha256": "13d874eeae7c0c4a4c616fa434c05c7fc6154da4ce45c5a52b74fa208d479650",
+    "characters": 2001,
+    "add_special_tokens": false
+  },
+  "seq_len": 64,
+  "mask_ratio": 0.5,
+  "n_masked": 32,
+  "mask_positions": [
+    0,
+    1,
+    2,
+    7,
+    8,
+    10,
+    12,
+    13,
+    14,
+    15,
+    19,
+    22,
+    24,
+    28,
+    29,
+    30,
+    31,
+    32,
+    34,
+    35,
+    36,
+    37,
+    40,
+    41,
+    43,
+    46,
+    47,
+    49,
+    52,
+    53,
+    54,
+    60
+  ],
+  "mask_token_id": 126336,
+  "dense_metrics_identity": {
+    "dense_target_nll": 2.421006202697754,
+    "ablated_target_nll": 2.421006202697754,
+    "target_nll_delta": 0.0,
+    "diffusion_objective_delta": 0.0,
+    "kl_dense_to_ablated": 0.0,
+    "js_divergence": 3.2709259301100246e-08,
+    "top1_flip_rate": 0.0,
+    "topk_jaccard": 1.0,
+    "top_k": 5,
+    "entropy_delta": 0.0,
+    "prob_delta_dense_top": 0.0,
+    "max_abs_logit_delta": 0.0
+  },
+  "dense_replay_max_abs_delta": 0.0,
+  "forward_stats": {
+    "dense": {
+      "seconds": 23.94068428600076,
+      "peak_gpu_allocated_mb": 2977.14111328125
+    },
+    "block17_fisher_low": {
+      "seconds": 21.684492414000488,
+      "peak_gpu_allocated_mb": 2977.14111328125
+    },
+    "block17_magnitude_low": {
+      "seconds": 22.00787907599988,
+      "peak_gpu_allocated_mb": 2977.14111328125
+    },
+    "block17_random": {
+      "seconds": 22.12632906900035,
+      "peak_gpu_allocated_mb": 2977.14111328125
+    },
+    "dense_replay": {
+      "seconds": 22.158896808001373,
+      "peak_gpu_allocated_mb": 2977.14111328125
+    }
+  },
+  "process_max_rss_mb": 2021.875,
+  "interventions": [
+    {
+      "block": 17,
+      "candidate": "fisher_low",
+      "channel_count": 614,
+      "predicted_damage_sum": 1.1028053210544346e-07,
+      "predicted_damage_fraction": 0.01551478301385253,
+      "magnitude_energy_sum": 2521.744162708521,
+      "magnitude_energy_fraction": 0.04967859685908096,
+      "dense_target_nll": 2.421006202697754,
+      "ablated_target_nll": 2.441591739654541,
+      "target_nll_delta": 0.02058553695678711,
+      "diffusion_objective_delta": 0.04117107391357422,
+      "kl_dense_to_ablated": 0.001219521858729422,
+      "js_divergence": 0.0003087888180743903,
+      "top1_flip_rate": 0.03125,
+      "topk_jaccard": 0.9479166666666666,
+      "top_k": 5,
+      "entropy_delta": 0.012318611145019531,
+      "prob_delta_dense_top": -0.003748596180230379,
+      "max_abs_logit_delta": 0.358492374420166,
+      "forward_seconds": 21.684492414000488
+    },
+    {
+      "block": 17,
+      "candidate": "magnitude_low",
+      "channel_count": 614,
+      "predicted_damage_sum": 4.4329085908174253e-07,
+      "predicted_damage_fraction": 0.06236423926665146,
+      "magnitude_energy_sum": 1865.2133758533746,
+      "magnitude_energy_fraction": 0.03674487869366612,
+      "dense_target_nll": 2.421006202697754,
+      "ablated_target_nll": 2.4101600646972656,
+      "target_nll_delta": -0.010846138000488281,
+      "diffusion_objective_delta": -0.021692276000976562,
+      "kl_dense_to_ablated": 0.001395382802002132,
+      "js_divergence": 0.00034375867107883096,
+      "top1_flip_rate": 0.0,
+      "topk_jaccard": 0.96875,
+      "top_k": 5,
+      "entropy_delta": 0.0048923492431640625,
+      "prob_delta_dense_top": 0.0007722013397142291,
+      "max_abs_logit_delta": 0.6826432347297668,
+      "forward_seconds": 22.00787907599988
+    },
+    {
+      "block": 17,
+      "candidate": "random",
+      "channel_count": 614,
+      "predicted_damage_sum": 3.521088552988519e-07,
+      "predicted_damage_fraction": 0.04953632688310212,
+      "magnitude_energy_sum": 2540.110077112913,
+      "magnitude_energy_fraction": 0.050040407097858,
+      "dense_target_nll": 2.421006202697754,
+      "ablated_target_nll": 2.444244384765625,
+      "target_nll_delta": 0.023238182067871094,
+      "diffusion_objective_delta": 0.04647636413574219,
+      "kl_dense_to_ablated": 0.0012299928348511457,
+      "js_divergence": 0.00030986289493739605,
+      "top1_flip_rate": 0.0,
+      "topk_jaccard": 0.9583333333333334,
+      "top_k": 5,
+      "entropy_delta": 0.007471323013305664,
+      "prob_delta_dense_top": -0.0022873433772474527,
+      "max_abs_logit_delta": 0.5874612331390381,
+      "forward_seconds": 22.12632906900035
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "dataset": "allenai/c4",
+  "configuration": "en",
+  "split": "validation",
+  "access": "datasets.load_dataset(..., streaming=True)",
+  "retrieved": "2026-09-16",
+  "selection": "first three stream rows with stripped text length at least 1200 characters",
+  "storage": "first 2000 characters after stripping, followed by one newline",
+  "samples": [
+    {
+      "stream_index": 0,
+      "file": "c4_validation_stream_0.txt",
+      "sha256": "6d740afa2260a33bb5d595f9ed48a814a8f861a1ae259a46551e9dbe813fdb3c"
+    },
+    {
+      "stream_index": 1,
+      "file": "c4_validation_stream_1.txt",
+      "sha256": "3690f59a81dbf3c9476bccaf7ef13358adddaab31a20049b919f83e68280b325"
+    },
+    {
+      "stream_index": 2,
+      "file": "c4_validation_stream_2.txt",
+      "sha256": "13d874eeae7c0c4a4c616fa434c05c7fc6154da4ce45c5a52b74fa208d479650"
+    }
+  ]
+}

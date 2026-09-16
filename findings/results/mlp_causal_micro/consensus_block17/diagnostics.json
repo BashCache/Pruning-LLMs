@@ -1,0 +1,49 @@
+{
+  "block": 17,
+  "channels": 12288,
+  "group_size": 614,
+  "screen_fraction": 0.2,
+  "screen_count": 2458,
+  "temporal_frequency_threshold": 0.9,
+  "risk_lambda": 0.25,
+  "primary_label": "independent_2048_256steps",
+  "capture_count": 3,
+  "unanimous_count": 2116,
+  "persistent_count": 1169,
+  "robust_bottom_count": 2458,
+  "eligible_count": 1144,
+  "eligible_fraction": 0.0930989608168602,
+  "selected_count": 614,
+  "selected_fraction": 0.049967447916666664,
+  "selected_vs_mean_fisher_overlap": 555,
+  "selected_predicted_damage_fraction": 0.01568969253003737,
+  "sources": [
+    {
+      "label": "independent_1024",
+      "compact_path": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/results/mlp_causal_micro/consensus_block17/independent_1024.pt",
+      "source": "/home/vanshnawander/ANLP/Pruning-20260826T143804Z-1-001/Pruning/independent-sampling/c4-128-1024-instruct/pruning_scores.pkl",
+      "source_size": 227118579,
+      "timesteps": 32,
+      "saved_vs_raw_sum_spearman": 0.9999999999870649,
+      "saved_vs_raw_sum_cosine": 0.9999999999999973
+    },
+    {
+      "label": "independent_2048",
+      "compact_path": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/results/mlp_causal_micro/consensus_block17/independent_2048.pt",
+      "source": "/home/vanshnawander/ANLP/Pruning-20260826T143804Z-1-001/Pruning/independent-sampling/c4-128-2048-instruct/pruning_scores.pkl",
+      "source_size": 227118579,
+      "timesteps": 32,
+      "saved_vs_raw_sum_spearman": 0.9999999999935327,
+      "saved_vs_raw_sum_cosine": 0.9999999999999989
+    },
+    {
+      "label": "independent_2048_256steps",
+      "compact_path": "/home/vanshnawander/ANLP/Pruning-LLMs/findings/results/mlp_causal_micro/consensus_block17/independent_2048_256steps.pt",
+      "source": "/home/vanshnawander/ANLP/Pruning-timestep-256/c4-2048-256-timesteps-instruct/pruning_scores.pkl",
+      "source_size": 447314604,
+      "timesteps": 64,
+      "saved_vs_raw_sum_spearman": 0.999411313945875,
+      "saved_vs_raw_sum_cosine": 0.9995990159036447
+    }
+  ]
+}

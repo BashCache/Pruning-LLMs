@@ -296,6 +296,10 @@ weight `pi[t]/q[t]`.
 
 ## Output index
 
+- `analysis/pruning_explorer.html`: self-contained interactive explanation and
+  layer explorer built from the real CSV measurements.
+- `analysis/build_pruning_explorer.py` and `pruning_explorer.template.html`:
+  reproducible generator and editable source for the explorer.
 - `analysis/DOWNLOADED_ARTIFACTS_ANALYSIS.md`: artifact-level conclusions and
   proposed scoring formula.
 - `analysis/PRUNING_FORMULA_AND_NEXT_STEPS.md`: mathematical derivation and
@@ -307,4 +311,3 @@ weight `pi[t]/q[t]`.
   block/projection summaries.
 - `results/illada8b/wanda_50/`: preliminary Wanda result and its measurement
   context.
-

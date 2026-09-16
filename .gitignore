@@ -220,3 +220,5 @@ references/
 AGENTS.md 
 models/
 .antigravitycli 
+pruning_video/
+*.pt 
