@@ -8,9 +8,9 @@ This document presents experimental evaluation results for structural pruning of
 
 Evaluation of 6 temporal aggregation strategies under global channel-level pruning across 20%, 30%, and 50% target sparsity:
 
-- **20% Sparsity**: [strategy_comparison_results_global_sparsity_20/strategy_comparison.json](file:///home/shruti/Pruning-LLMs/strategy_comparison_results_global_sparsity_20/strategy_comparison.json) *(actual sparsity: ~21.42%)*
-- **30% Sparsity**: [strategy_comparison_results_global_sparsity_30/strategy_comparison.json](file:///home/shruti/Pruning-LLMs/strategy_comparison_results_global_sparsity_30/strategy_comparison.json) *(actual sparsity: ~30.73%)*
-- **50% Sparsity**: [strategy_comparison_results_global_sparsity_50/strategy_comparison.json](file:///home/shruti/Pruning-LLMs/strategy_comparison_results_global_sparsity_50/strategy_comparison.json) *(actual sparsity: ~49.34%)*
+- **20% Sparsity**: *(actual sparsity: ~21.42%)*
+- **30% Sparsity**: *(actual sparsity: ~30.73%)*
+- **50% Sparsity**: *(actual sparsity: ~49.34%)*
 
 ### 20% Global Sparsity (Channel Level)
 
@@ -27,10 +27,10 @@ Evaluation of 6 temporal aggregation strategies under global channel-level pruni
 
 | Strategy | ARC-Easy | ARC-Challenge | PIQA | Winogrande | Average (4 tasks) |
 |:---|---:|---:|---:|---:|---:|
-| `Sink-Aware` *(Baseline)* | **71.75%** | **38.20%** | **69.55%** | **67.40%** | **61.73%** |
+| `Sink-Aware` *(Baseline)* | 71.75% | 38.20% | 69.55% | 67.40% | 61.73% |
 | `LLaDA-structure` *(Baseline)* | 69.07% | 37.80% | 68.34% | 66.30% | 60.38% |
-| `snr_weighted` | 62.08% | 34.81% | 66.00% | 63.30% | 56.55% |
-| `max_pooling` | 61.78% | 35.49% | 66.00% | 62.75% | 56.51% |
+| `snr_weighted` | **62.08%** | 34.81% | **66.00%** | **63.30%** | **56.55%** |
+| `max_pooling` | 61.78% | **35.49%** | **66.00%** | 62.75% | 56.51% |
 | `mean_plus_1p0std` | 59.72% | 33.36% | 65.07% | 61.56% | 54.93% |
 | `inv_linear` | 58.42% | 34.47% | 65.51% | 61.17% | 54.89% |
 | `linear_ramp` | 55.09% | 32.42% | 64.09% | 60.14% | 52.94% |
@@ -40,11 +40,11 @@ Evaluation of 6 temporal aggregation strategies under global channel-level pruni
 
 | Strategy | ARC-Easy | ARC-Challenge | PIQA | Winogrande | Average (4 tasks) |
 |:---|---:|---:|---:|---:|---:|
-| `Sink-Aware` *(Baseline)* | **52.79%** | **23.62%** | **60.37%** | **57.24%** | **48.51%** |
+| `Sink-Aware` *(Baseline)* | 52.79% | 23.62% | 60.37% | 57.24% | 48.51% |
 | `LLaDA-structure` *(Baseline)* | 48.53% | 20.39% | 58.98% | 55.72% | 45.91% |
-| `mean_plus_1p0std` | 40.07% | 23.38% | 60.23% | 53.99% | 44.42% |
-| `snr_weighted` | 40.99% | 23.12% | 60.01% | 53.43% | 44.39% |
-| `max_pooling` | 40.95% | 21.33% | 60.39% | 53.43% | 44.03% |
+| `mean_plus_1p0std` | 40.07% | **23.38%** | 60.23% | **53.99%** | **44.42%** |
+| `snr_weighted` | **40.99%** | 23.12% | 60.01% | 53.43% | 44.39% |
+| `max_pooling` | 40.95% | 21.33% | **60.39%** | 53.43% | 44.03% |
 | `inv_linear` | 40.03% | 23.29% | 59.41% | 52.80% | 43.88% |
 | `linear_ramp` | 36.62% | 22.27% | 58.49% | 53.35% | 42.68% |
 | `log_decay_a1_0` | 36.41% | 20.82% | 57.18% | 51.78% | 41.55% |
@@ -62,10 +62,10 @@ Evaluation of 6 temporal aggregation strategies under global channel-level pruni
 ## 2. 20% Sparsity: Structural Regimes & Layer Distribution Comparison
 
 A comparative evaluation of 4 distinct pruning formulations at the 20% overall sparsity budget:
-1. **Global Sparsity (Channel Level)**: [strategy_comparison_results_global_sparsity_20/strategy_comparison.json](file:///home/shruti/Pruning-LLMs/strategy_comparison_results_global_sparsity_20/strategy_comparison.json)
-2. **Global Sparsity (Head Level)**: [strategy_comparison_results_global_sparsity_20_head_pruning/strategy_comparison.json](file:///home/shruti/Pruning-LLMs/strategy_comparison_results_global_sparsity_20_head_pruning/strategy_comparison.json)
-3. **Layer-wise Sparsity Allocation**: [strategy_comparison_results_diff_layer_sparsity_20/strategy_comparison.json](file:///home/shruti/Pruning-LLMs/strategy_comparison_results_diff_layer_sparsity_20/strategy_comparison.json)
-4. **Layer-wise Sparsity Allocation (Aggressive Mid-Layers)**: [strategy_comparison_results_different_sparsity_more_agg_middle_gs_20/strategy_comparison.json](file:///home/shruti/Pruning-LLMs/strategy_comparison_results_different_sparsity_more_agg_middle_gs_20/strategy_comparison.json)
+1. **Global Sparsity (Channel Level)**
+2. **Global Sparsity (Head Level)**
+3. **Layer-wise Sparsity Allocation**
+4. **Layer-wise Sparsity Allocation (Aggressive Mid-Layers)**
 
 ---
 
