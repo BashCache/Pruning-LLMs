@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 # eval_diffusion.py
 """
-Evaluation harness adapter for discrete diffusion language models (LLaDA).
+Evaluation harness adapter for discrete diffusion language models (LLaDA)
+and FLARE / standard causal LMs (Qwen3.5, etc.).
 Inspired by https://github.com/ML-GSAI/SMDM
 
 Supports:
-  - Log-likelihood estimation via Monte Carlo masking (diffusion-aware)
-  - Greedy suffix prediction for LAMBADA-style tasks
-  - Conditional generation via block-denoising
-  - Standard lm-evaluation-harness task benchmarking
+  - LLaDA: Monte Carlo masking log-likelihood, greedy suffix check, block-denoising generation
+  - FLARE: Standard causal LM perplexity and lm-eval loglikelihood
+  - Auto-detects model type from config.json (override with --model_type)
 
 Usage
 -----
-# Perplexity on saved pruned model
+# LLaDA pruned model
 python eval_diffusion.py --model ./llada_pruned --ppl_datasets wikitext2 c4
 
-# Task benchmarks
+# FLARE pruned model (auto-detected)
+python eval_diffusion.py --model ./flare_pruned_max_pooling --ppl_datasets wikitext2 c4
+
+# Force model type
+python eval_diffusion.py --model ./flare_pruned_max_pooling --model_type flare \
+    --tasks winogrande hellaswag arc_easy arc_challenge piqa --batch_size 8
+
+# LLaDA task benchmarks
 python eval_diffusion.py \
     --model /home/shruti/Pruning-LLMs/llada_pruned_2048ctx_logdecay_aggregation \
     --tasks winogrande hellaswag arc_easy arc_challenge piqa \
@@ -35,13 +42,7 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
-
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
-
-from data.calibration import _load_wikitext2, _load_c4
-from utils.model_utils import _llada_compat_patches, load_llada_model_and_tokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel
 
 try:
     import accelerate
@@ -51,6 +52,7 @@ except ImportError:
 
 try:
     import lm_eval
+    import lm_eval.models  # noqa: F401 – eagerly register all built-in models (incl. "hf")
     from lm_eval.api.model import LM
     from lm_eval.api.registry import register_model
     from datasets import Dataset
@@ -59,7 +61,45 @@ except ImportError:
     _HAS_LM_EVAL = False
     print("WARNING: lm_eval not installed. Install via: pip install lm_eval")
 
-from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from data.calibration import _load_wikitext2, _load_c4
+from utils.model_utils import _llada_compat_patches, load_llada_model_and_tokenizer
+
+# ======================================================================== #
+#  Model-type detection                                                      #
+# ======================================================================== #
+
+# Model types that are standard causal LMs (FLARE family)
+_FLARE_MODEL_TYPES = {
+    "qwen3_5_text", "qwen2", "qwen3", "llama", "mistral", "falcon",
+    "mpt", "gpt2", "gpt_neox", "gemma", "gemma2", "phi", "phi3",
+}
+
+
+def detect_model_type(model_path: str) -> str:
+    """Return 'flare' for standard causal LMs, 'llada' for discrete diffusion.
+
+    Reads model_path/config.json and checks 'model_type'. Falls back to
+    'llada' if config is missing or model_type is unknown.
+    """
+    cfg_path = os.path.join(model_path, "config.json")
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path) as f:
+                cfg = json.load(f)
+            mt = cfg.get("model_type", "").lower()
+            if mt in _FLARE_MODEL_TYPES:
+                logger.info(f"Auto-detected model type: flare ({mt})")
+                return "flare"
+            # LLaDA models typically have model_type 'llada' or custom
+            logger.info(f"Auto-detected model type: llada ({mt or 'unknown'})")
+            return "llada"
+        except Exception as e:
+            logger.warning(f"Could not read config.json: {e}. Defaulting to llada.")
+    return "llada"
 
 
 logger = logging.getLogger(__name__)
@@ -79,25 +119,120 @@ def set_seed(seed: int) -> None:
     torch.backends.cudnn.benchmark = False
 
 
-def load_model_and_tokenizer(
+def load_flare_model_and_tokenizer(
     model_path: str,
+    peft_model: str = None,
     dtype: str = "bfloat16",
     device: str = "cuda",
     trust_remote_code: bool = True,
 ):
-    """Load LLaDA / compatible discrete diffusion LM using utils.model_utils."""
-    return load_llada_model_and_tokenizer(
+    """Load a FLARE / standard causal LM (Qwen3.5, etc.)."""
+    torch_dtype = getattr(torch, dtype, torch.bfloat16)
+    logger.info(f"Loading FLARE tokenizer from '{model_path}' ...")
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=trust_remote_code)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    logger.info(f"Loading FLARE model from '{model_path}' ({dtype}) on {device} ...")
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path,
+        torch_dtype=torch_dtype,
+        device_map=device,
+        trust_remote_code=trust_remote_code,
+    )
+    model.eval()
+    logger.info(
+        f"FLARE Model loaded. Parameters: "
+        f"{sum(p.numel() for p in model.parameters()) / 1e9:.2f}B"
+    )
+    if peft_model:
+        from peft import PeftModel
+        logger.info(f"Loading PEFT adapter from {peft_model}")
+        model = PeftModel.from_pretrained(model, peft_model)
+    return model, tokenizer
+
+
+def load_model_and_tokenizer(
+    model_path: str,
+    model_type: str = "auto",
+    peft_model: str = None,
+    dtype: str = "bfloat16",
+    device: str = "cuda",
+    trust_remote_code: bool = True,
+):
+    """Route to FLARE or LLaDA loader based on model_type ('auto', 'flare', 'llada')."""
+    if model_type == "auto":
+        model_type = detect_model_type(model_path)
+    if model_type == "flare":
+        return load_flare_model_and_tokenizer(
+            model_path, peft_model=peft_model, dtype=dtype,
+            device=device, trust_remote_code=trust_remote_code,
+        )
+    # Default: LLaDA discrete diffusion
+    model, tokenizer = load_llada_model_and_tokenizer(
         model_path_or_config=model_path,
         dtype=dtype,
         device=device,
         trust_remote_code=trust_remote_code,
     )
+    if peft_model:
+        from peft import PeftModel
+        logger.info(f"Loading PEFT adapter from {peft_model}")
+        model = PeftModel.from_pretrained(model, peft_model)
+    return model, tokenizer
 
 
 
 # ======================================================================== #
 #  Standalone Perplexity Evaluation                                          #
 # ======================================================================== #
+
+def evaluate_perplexity_causal(
+    model,
+    tokenizer,
+    dataset: str = "wikitext2",
+    seq_len: int = 512,
+    device: str = "cuda",
+) -> float:
+    """
+    Standard causal LM perplexity (next-token NLL) for FLARE / Qwen3.5 models.
+    Uses a sliding-window approach over the test corpus.
+    """
+    loader_map = {
+        "wikitext2": _load_wikitext2,
+        "c4":        _load_c4,
+    }
+    if dataset not in loader_map:
+        raise ValueError(f"Dataset must be one of {list(loader_map)}")
+
+    logger.info(f"Computing causal LM perplexity on {dataset} (seq_len={seq_len}) ...")
+    _, testenc = loader_map[dataset](num_samples=0, seq_len=seq_len, tokenizer=tokenizer, seed=42)
+    test_ids = testenc.input_ids if hasattr(testenc, "input_ids") else testenc
+    if isinstance(test_ids, dict):
+        test_ids = test_ids["input_ids"]
+
+    nsamples = test_ids.numel() // seq_len
+    if nsamples == 0:
+        return float("nan")
+
+    model.eval()
+    total_nll = 0.0
+    total_tokens = 0
+
+    with torch.no_grad():
+        for i in tqdm(range(nsamples), desc=f"PPL/{dataset} (causal)"):
+            ids = test_ids[:, i * seq_len : (i + 1) * seq_len].to(device)  # (1, L)
+            out = model(ids, labels=ids)
+            # out.loss is mean NLL over tokens
+            nll = out.loss.float().item()
+            total_nll += nll * ids.shape[1]
+            total_tokens += ids.shape[1]
+
+    mean_nll = total_nll / total_tokens if total_tokens > 0 else float("nan")
+    ppl = math.exp(mean_nll) if not math.isnan(mean_nll) else float("nan")
+    logger.info(f"Perplexity [{dataset}]: {ppl:.2f} (mean NLL={mean_nll:.4f})")
+    return ppl
+
 
 def evaluate_perplexity(
     model,
@@ -214,6 +349,7 @@ if _HAS_LM_EVAL:
         def __init__(
             self,
             model_path: str = "",
+            peft_model: str = None,
             mask_id: int = MASK_TOKEN_ID_DEFAULT,
             dtype: str = "bfloat16",
             device: str = "cuda",
@@ -256,6 +392,11 @@ if _HAS_LM_EVAL:
             )
             if not hasattr(self.model.config, "use_cache"):
                 self.model.config.use_cache = False
+                
+            if peft_model:
+                from peft import PeftModel
+                logger.info(f"Loading PEFT adapter from {peft_model}")
+                self.model = PeftModel.from_pretrained(self.model, peft_model)
 
             self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
             self.mask_id = (
@@ -456,10 +597,14 @@ if _HAS_LM_EVAL:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Evaluation script for discrete diffusion LMs (LLaDA).",
+        description="Evaluation script for LLaDA discrete diffusion LMs and FLARE causal LMs.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--model", required=True, metavar="PATH_OR_HF_ID")
+    p.add_argument("--model_type", default="auto", choices=["auto", "llada", "flare"],
+                   help="Model type: 'auto' detects from config.json, 'llada' forces diffusion "
+                        "MC evaluation, 'flare' forces standard causal LM evaluation.")
+    p.add_argument("--peft_model", default=None, metavar="PATH", help="Path to PEFT/LoRA adapter (optional)")
     p.add_argument("--dtype",   default="bfloat16", choices=["float32", "float16", "bfloat16"])
     p.add_argument("--device",  default="cuda")
     p.add_argument("--seed",    type=int, default=42)
@@ -505,14 +650,31 @@ def main():
     set_seed(args.seed)
     results = {}
 
+    # Resolve effective model type once (used by PPL and lm-eval routing)
+    effective_model_type = args.model_type
+    if effective_model_type == "auto":
+        effective_model_type = detect_model_type(args.model)
+    logger.info(f"Effective model type: {effective_model_type}")
+
     # ── Perplexity ───────────────────────────────────────────────────── #
     if args.ppl_datasets:
         model, tokenizer = load_model_and_tokenizer(
-            args.model, dtype=args.dtype, device=args.device,
+            args.model,
+            model_type=effective_model_type,
+            peft_model=args.peft_model,
+            dtype=args.dtype,
+            device=args.device,
             trust_remote_code=args.trust_remote_code,
         )
         for ds in args.ppl_datasets:
-            ppl = evaluate_perplexity(model, tokenizer, ds, args.ppl_seq_len, args.device)
+            if effective_model_type == "flare":
+                ppl = evaluate_perplexity_causal(
+                    model, tokenizer, ds, args.ppl_seq_len, args.device
+                )
+            else:
+                ppl = evaluate_perplexity(
+                    model, tokenizer, ds, args.ppl_seq_len, args.device
+                )
             results[f"perplexity_{ds}"] = ppl
         del model
         torch.cuda.empty_cache()
@@ -522,21 +684,39 @@ def main():
         if not _HAS_LM_EVAL:
             logger.error("lm_eval is not installed. Install via: pip install lm_eval")
         else:
-            model_args = (
-                f"model_path={args.model},"
-                f"dtype={args.dtype},"
-                f"device={args.device},"
-                f"batch_size={args.batch_size},"
-                f"mc_num={args.mc_num},"
-                f"is_check_greedy={args.is_check_greedy},"
-                f"cfg={args.cfg},"
-                f"steps={args.steps},"
-                f"gen_length={args.gen_length},"
-                f"block_length={args.block_length},"
-                f"remasking={args.remasking}"
-            )
+            if effective_model_type == "flare":
+                # FLARE: use lm_eval's built-in hf causal LM adapter
+                model_args = (
+                    f"pretrained={args.model},"
+                    f"dtype={args.dtype},"
+                    f"device={args.device},"
+                    f"batch_size={args.batch_size},"
+                    f"trust_remote_code=True"
+                )
+                if args.peft_model:
+                    model_args += f",peft={args.peft_model}"
+                lm_model_key = "hf"
+            else:
+                # LLaDA diffusion adapter
+                model_args = (
+                    f"model_path={args.model},"
+                    f"dtype={args.dtype},"
+                    f"device={args.device},"
+                    f"batch_size={args.batch_size},"
+                    f"mc_num={args.mc_num},"
+                    f"is_check_greedy={args.is_check_greedy},"
+                    f"cfg={args.cfg},"
+                    f"steps={args.steps},"
+                    f"gen_length={args.gen_length},"
+                    f"block_length={args.block_length},"
+                    f"remasking={args.remasking}"
+                )
+                if args.peft_model:
+                    model_args += f",peft_model={args.peft_model}"
+                lm_model_key = "llada_diffusion"
+
             task_results = lm_eval.simple_evaluate(
-                model      = "llada_diffusion",
+                model      = lm_model_key,
                 model_args = model_args,
                 tasks      = args.tasks,
                 num_fewshot= args.num_fewshot,
