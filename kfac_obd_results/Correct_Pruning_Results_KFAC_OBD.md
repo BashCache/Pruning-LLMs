@@ -27,8 +27,10 @@ Evaluation of 6 temporal aggregation strategies under global channel-level pruni
 
 | Strategy | ARC-Easy | ARC-Challenge | PIQA | Winogrande | Average (4 tasks) |
 |:---|---:|---:|---:|---:|---:|
-| `snr_weighted` | **62.08%** | 34.81% | **66.00%** | **63.30%** | **56.55%** |
-| `max_pooling` | 61.78% | **35.49%** | **66.00%** | 62.75% | 56.51% |
+| `Sink-Aware` *(Baseline)* | **71.75%** | **38.20%** | **69.55%** | **67.40%** | **61.73%** |
+| `LLaDA-structure` *(Baseline)* | 69.07% | 37.80% | 68.34% | 66.30% | 60.38% |
+| `snr_weighted` | 62.08% | 34.81% | 66.00% | 63.30% | 56.55% |
+| `max_pooling` | 61.78% | 35.49% | 66.00% | 62.75% | 56.51% |
 | `mean_plus_1p0std` | 59.72% | 33.36% | 65.07% | 61.56% | 54.93% |
 | `inv_linear` | 58.42% | 34.47% | 65.51% | 61.17% | 54.89% |
 | `linear_ramp` | 55.09% | 32.42% | 64.09% | 60.14% | 52.94% |
@@ -38,16 +40,22 @@ Evaluation of 6 temporal aggregation strategies under global channel-level pruni
 
 | Strategy | ARC-Easy | ARC-Challenge | PIQA | Winogrande | Average (4 tasks) |
 |:---|---:|---:|---:|---:|---:|
-| `mean_plus_1p0std` | 40.07% | **23.38%** | 60.23% | **53.99%** | **44.42%** |
-| `snr_weighted` | **40.99%** | 23.12% | 60.01% | 53.43% | 44.39% |
-| `max_pooling` | 40.95% | 21.33% | **60.39%** | 53.43% | 44.03% |
+| `Sink-Aware` *(Baseline)* | **52.79%** | **23.62%** | **60.37%** | **57.24%** | **48.51%** |
+| `LLaDA-structure` *(Baseline)* | 48.53% | 20.39% | 58.98% | 55.72% | 45.91% |
+| `mean_plus_1p0std` | 40.07% | 23.38% | 60.23% | 53.99% | 44.42% |
+| `snr_weighted` | 40.99% | 23.12% | 60.01% | 53.43% | 44.39% |
+| `max_pooling` | 40.95% | 21.33% | 60.39% | 53.43% | 44.03% |
 | `inv_linear` | 40.03% | 23.29% | 59.41% | 52.80% | 43.88% |
 | `linear_ramp` | 36.62% | 22.27% | 58.49% | 53.35% | 42.68% |
 | `log_decay_a1_0` | 36.41% | 20.82% | 57.18% | 51.78% | 41.55% |
 
+> *Reference Baseline: **LLaDA (Base)** unpruned scores: ARC-Easy: 74.20%, ARC-Challenge: 44.37%, PIQA: 79.42%, WinoGrande: 73.88% (Average: 67.97%).*
+
 ### Key Observations across Global Sparsity Levels
-1. **Performance Scaling**: Average 4-task accuracy drops gracefully from **~61.1%** at 20% sparsity down to **~56.5%** at 30% sparsity, and **~44.4%** at 50% sparsity.
-2. **Strategy Robustness**: `max_pooling` and `snr_weighted` consistently outperform ramp and decay weighting across all sparsity regimes. At high sparsity (50%), variance-aware `mean_plus_1p0std` emerges as the top performer.
+1. **Comparison with Sink-Aware Baseline**:
+   - **At 30% Sparsity**: The `Sink-Aware` baseline achieves **61.73%** 4-task average (ARC-E: 71.75%, ARC-C: 38.20%, PIQA: 69.55%, WinoG: 67.40%), outperforming `LLaDA-structure` (60.38%) and the best K-FAC OBD strategy (`snr_weighted`: 56.55%, `max_pooling`: 56.51%).
+   - **At 50% Sparsity**: The `Sink-Aware` baseline achieves **48.51%** 4-task average (ARC-E: 52.79%, ARC-C: 23.62%, PIQA: 60.37%, WinoG: 57.24%), outperforming `LLaDA-structure` (45.91%) and leading over the best K-FAC OBD strategies (`mean_plus_1p0std`: 44.42%, `snr_weighted`: 44.39%) by +4.09 percentage points.
+2. **Strategy Robustness**: Among temporal aggregation schemes for K-FAC OBD, `max_pooling` and `snr_weighted` consistently lead at 20% and 30% sparsity, while variance-aware `mean_plus_1p0std` and `snr_weighted` retain the most accuracy under aggressive 50% pruning.
 
 ---
 
