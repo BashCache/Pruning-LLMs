@@ -1,0 +1,11 @@
+torch>=2.1.0
+transformers>=4.38.0
+datasets>=2.14.0
+peft>=0.7.0
+lm-eval>=0.4.0
+accelerate>=0.25.0
+sentencepiece
+scipy
+numpy
+pyyaml
+tqdm

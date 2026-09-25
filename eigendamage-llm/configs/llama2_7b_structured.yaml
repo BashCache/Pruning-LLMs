@@ -1,0 +1,22 @@
+_base_: base_defaults.yaml
+
+model_name: "meta-llama/Llama-2-7b-hf"
+
+calibration:
+  seqlen: 2048
+
+kfac:
+  k: 256
+  damping_scale: 0.01
+  sequential: true
+
+pruning:
+  mode: "structured"
+  method: "eigenbasis"
+  compression_ratio: 0.2     # Sweep: 0.20, 0.35, 0.50
+  target_ffn: true
+  target_attn: true
+
+# Structured pruning — also run LLM-Pruner baseline for comparison:
+#   python scripts/run_pruning.py --config configs/llama2_7b_structured.yaml \
+#       --pruning.method llm_pruner --pruning.compression_ratio 0.35

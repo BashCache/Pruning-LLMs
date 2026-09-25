@@ -1,0 +1,18 @@
+_base_: base_defaults.yaml
+
+model_name: "meta-llama/Llama-2-7b-hf"
+
+calibration:
+  seqlen: 2048   # Use 2048 to match SparseGPT protocol (Llama-2 native ctx is 4096)
+                  # Documented deviation from native context: matches published baselines.
+
+kfac:
+  k: 256         # Sweep: 64, 128, 256, 512 — report rank sensitivity
+  damping_scale: 0.01
+  sequential: true
+
+pruning:
+  mode: "unstructured"
+  method: "eigenbasis"
+  target_ffn: true
+  target_attn: true

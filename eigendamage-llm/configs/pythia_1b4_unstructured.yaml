@@ -1,0 +1,14 @@
+_base_: base_defaults.yaml
+
+model_name: "EleutherAI/pythia-1.4b"
+
+kfac:
+  k: 256
+  damping_scale: 0.01
+  sequential: true
+
+pruning:
+  mode: "unstructured"
+  method: "eigenbasis"
+  target_ffn: true
+  target_attn: true

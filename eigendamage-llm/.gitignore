@@ -1,0 +1,28 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+*.so
+*.pyd
+*.pyo
+
+# Model checkpoints (large files)
+results/*/
+!results/.gitkeep
+
+# Cached data
+calib_data.pt
+*.pt
+*.bin
+*.safetensors
+
+# Logs
+*.log
+runs/
+
+# IDE
+.vscode/
+.idea/
+.env

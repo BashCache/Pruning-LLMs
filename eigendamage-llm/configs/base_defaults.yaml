@@ -1,0 +1,51 @@
+# Base defaults — inherited by all experiment configs.
+# Override any field in a child config.
+
+# ── Model ────────────────────────────────────────────────────────────────────
+model_name: "EleutherAI/pythia-410m"
+dtype: "float16"              # fp16 for all models
+cache_dir: null              # directory to cache downloaded HF models/datasets (or null for default)
+
+# ── Calibration ──────────────────────────────────────────────────────────────
+calibration:
+  dataset: "allenai/c4"
+  nsamples: 128
+  seqlen: 2048
+  seed: 0                     # matches SparseGPT paper; log this in every run
+  cache_path: "calib_data.pt" # cached tokenized tensors; shared by all methods
+
+# ── K-FAC / Eigenbasis ────────────────────────────────────────────────────────
+kfac:
+  k: 256                      # rank for randomized eigendecomp (sweep: 64,128,256,512)
+  damping_scale: 0.01         # λ = damping_scale * mean(diag(A_or_G))
+  sequential: true            # process layers sequentially (matches SparseGPT approach,
+                              # produces accurate downstream statistics, lower peak VRAM)
+
+# ── Pruning ───────────────────────────────────────────────────────────────────
+pruning:
+  mode: "unstructured"        # "unstructured" | "structured" | "nm"
+  sparsity: 0.5               # for unstructured / nm
+  nm_n: 2                     # N for N:M semi-structured
+  nm_m: 4                     # M for N:M semi-structured
+  compression_ratio: 0.2      # for structured (fraction of params to remove)
+  method: "eigenbasis"        # "eigenbasis" | "magnitude" | "wanda" | "sparsegpt" | "llm_pruner"
+  # Target layer scope:
+  target_ffn: true
+  target_attn: true
+
+# ── Recovery (LoRA) ───────────────────────────────────────────────────────────
+recovery:
+  enabled: false
+  lora_rank: 8
+  lora_alpha: 16
+  steps: 500
+  lr: 3.0e-4
+  dataset: "allenai/c4"      # identical across all methods
+  iterative: false            # if true: prune → recover → prune → recover
+
+# ── Output ────────────────────────────────────────────────────────────────────
+output:
+  save_pruned_model: true
+  results_csv: "results/results.csv"
+  log_pruning_time: true
+  log_peak_memory: true

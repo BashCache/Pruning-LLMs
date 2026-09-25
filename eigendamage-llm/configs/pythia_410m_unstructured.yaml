@@ -1,0 +1,19 @@
+_base_: base_defaults.yaml
+
+model_name: "EleutherAI/pythia-410m"
+
+kfac:
+  k: 128       # smaller model → smaller layers, lower rank needed
+  damping_scale: 0.01
+  sequential: true
+
+pruning:
+  mode: "unstructured"
+  method: "eigenbasis"
+  target_ffn: true
+  target_attn: true
+
+# Run this config with multiple sparsity overrides:
+#   python scripts/run_pruning.py --config configs/pythia_410m_unstructured.yaml \
+#       --pruning.sparsity 0.5
+#   ... 0.6, 0.7, nm
