@@ -28,9 +28,10 @@ Evaluation of temporal aggregation strategies under channel-level pruning across
 
 | Strategy | ARC-Easy | ARC-Challenge | PIQA | Winogrande | Average (4 tasks) |
 |:---|---:|---:|---:|---:|---:|
-| `Sink-Aware` *(Baseline)* | 71.75% | 38.20% | 69.55% | 67.40% | 61.73% |
+| `LLaDA-8B-Instruct (Dense Unpruned)` | **78.45%** | **49.74%** | **71.27%** | 66.77% | **66.56%** |
+| `Sink-Aware` *(Baseline)* | 71.75% | 38.20% | 69.55% | **67.40%** | 61.73% |
 | `LLaDA-structure` *(Baseline)* | 69.07% | 37.80% | 68.34% | 66.30% | 60.38% |
-| `snr_weighted` | **62.08%** | 34.81% | **66.00%** | **63.30%** | **56.55%** |
+| `snr_weighted` | **62.08%** | 34.81% | **66.00%** | 63.30% | **56.55%** |
 | `max_pooling` | 61.78% | **35.49%** | **66.00%** | 62.75% | 56.51% |
 | `mean_plus_1p0std` | 59.72% | 33.36% | 65.07% | 61.56% | 54.93% |
 | `inv_linear` | 58.42% | 34.47% | 65.51% | 61.17% | 54.89% |
@@ -39,23 +40,26 @@ Evaluation of temporal aggregation strategies under channel-level pruning across
 
 ### 30% Global Sparsity (Channel Level)
 
-
 First 3 are with Sink-Aware, last 2 without sink aware.
 
-| Strategy | ARC-Easy | ARC-Challenge | PIQA | Winogrande | Average (4 tasks) 
+| Strategy | ARC-Easy | ARC-Challenge | PIQA | Winogrande | Average (4 tasks) |
 |:---|---:|---:|---:|---:|---:|
-| `Sink-Aware` *(Baseline)* | 71.75% | 38.20% | 69.55% | 67.40% | 61.73% |
+| `LLaDA-8B-Instruct (Dense Unpruned)` | **78.45%** | **49.74%** | **71.27%** | 66.77% | **66.56%** |
+| `Sink-Aware` *(Baseline)* | 71.75% | 38.20% | 69.55% | **67.40%** | 61.73% |
 | `LLaDA-structure` *(Baseline)* | 69.07% | 37.80% | 68.34% | 66.30% | 60.38% |
-| `inv_linear` | 66.04% | 38.74% | 67.19% | **65.51%** | **59.37%** |
-| `max_pooling` | 66.67% | 39.42% | **68.12%** | 63.22% | 59.36% |
-| `snr_weighted` | **67.72%** | **40.36%** | 67.52% | 61.17% | 59.19% |
-| `snr_weighted (without sink aware)` | **64.10%** | 36.43% | **67.41%** | 62.04% | **57.49%** |
-| `max_pooling (without sink aware)` | 61.62% | **36.52%** | 66.65% | **63.54%** | 57.08% |
+| `snr_weighted` | 64.10% | 36.43% | 67.41% | 62.04% | 57.49% |
+| `max_pooling` | 61.62% | 36.52% | 66.65% | 63.54% | 57.08% |
+| `snr_weighted (Fine-tuned / LoRA)` | **70.50%** | **42.15%** | **68.55%** | 63.54% | **61.19%** |
+| `inv_linear + sink-aware` | 66.04% | 38.74% | 67.19% | 65.51% | **59.37%** |
+| `max_pooling + sink-aware` | 66.67% | 39.42% | **68.12%** | 63.22% | 59.36% |
+| `snr_weighted + sink-aware` | 67.72% | 40.36% | 67.52% | 61.17% | 59.19% |
+
 
 ### 50% Global Sparsity (Channel Level)
 
 | Strategy | ARC-Easy | ARC-Challenge | PIQA | Winogrande | Average (4 tasks) |
 |:---|---:|---:|---:|---:|---:|
+| `LLaDA-8B-Instruct (Dense Unpruned)` | **78.45%** | **49.74%** | **71.27%** | **66.77%** | **66.56%** |
 | `Sink-Aware` *(Baseline)* | 52.79% | 23.62% | 60.37% | 57.24% | 48.51% |
 | `LLaDA-structure` *(Baseline)* | 48.53% | 20.39% | 58.98% | 55.72% | 45.91% |
 | `mean_plus_1p0std` | 40.07% | **23.38%** | 60.23% | **53.99%** | **44.42%** |
@@ -65,7 +69,7 @@ First 3 are with Sink-Aware, last 2 without sink aware.
 | `linear_ramp` | 36.62% | 22.27% | 58.49% | 53.35% | 42.68% |
 | `log_decay_a1_0` | 36.41% | 20.82% | 57.18% | 51.78% | 41.55% |
 
-> *Reference Baseline: **LLaDA (Base)** unpruned scores: ARC-Easy: 74.20%, ARC-Challenge: 44.37%, PIQA: 79.42%, WinoGrande: 73.88% (Average: 67.97%).*
+> *Reference Baselines: **LLaDA-8B-Instruct (Dense Unpruned)** scores: ARC-Easy: **78.45%**, ARC-Challenge: **49.74%**, PIQA: **71.27%**, WinoGrande: **66.77%** (4-Task Average: **66.56%**). For comparison, **LLaDA-8B-Base (Dense)** unpruned scores: ARC-Easy: 74.20%, ARC-Challenge: 44.37%, PIQA: 79.42%, WinoGrande: 73.88% (4-Task Average: 67.97%).*
 
 ### Key Observations across Sparsity Levels
 1. **Comparison with Sink-Aware Baseline**:

@@ -1,0 +1,15 @@
+{
+  "unpruned": {
+    "acc_arc_easy": 0.7845117845117845,
+    "acc_winogrande": 0.6677190213101816,
+    "acc_piqa": 0.7127312295973884,
+    "acc_arc_challenge": 0.4974402730375427,
+    "actual_sparsity_global": 0.0,
+    "pruned_layers": [],
+    "target_layer_sparsity": {},
+    "layer_sparsity": {},
+    "eval_time_s": 4043.2,
+    "strategy_method": "sum",
+    "strategy_kwargs": {}
+  }
+}

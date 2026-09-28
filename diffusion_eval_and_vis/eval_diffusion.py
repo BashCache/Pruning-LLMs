@@ -611,7 +611,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--trust_remote_code", action="store_true", default=True)
 
     ppl = p.add_argument_group("Perplexity")
-    ppl.add_argument("--ppl_datasets", nargs="+", default=["wikitext2", "c4"], metavar="DS")
+    ppl.add_argument("--ppl_datasets", nargs="*", default=["wikitext2", "c4"], metavar="DS",
+                     help="Perplexity datasets to evaluate. Leave empty or pass 'none' to skip.")
     ppl.add_argument("--ppl_seq_len",  type=int, default=512, metavar="L")
 
     lme = p.add_argument_group("lm-eval Tasks")
@@ -657,7 +658,8 @@ def main():
     logger.info(f"Effective model type: {effective_model_type}")
 
     # ── Perplexity ───────────────────────────────────────────────────── #
-    if args.ppl_datasets:
+    clean_ppl_datasets = [d for d in args.ppl_datasets if d.lower() not in ("none", "null", "")] if args.ppl_datasets else []
+    if clean_ppl_datasets:
         model, tokenizer = load_model_and_tokenizer(
             args.model,
             model_type=effective_model_type,
@@ -666,7 +668,7 @@ def main():
             device=args.device,
             trust_remote_code=args.trust_remote_code,
         )
-        for ds in args.ppl_datasets:
+        for ds in clean_ppl_datasets:
             if effective_model_type == "flare":
                 ppl = evaluate_perplexity_causal(
                     model, tokenizer, ds, args.ppl_seq_len, args.device

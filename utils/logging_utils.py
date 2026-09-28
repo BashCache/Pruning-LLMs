@@ -1,8 +1,5 @@
-# utils/logging_utils.py
-
 import logging
 import sys
-
 
 def setup_logging(level: str = "INFO", log_file: str = None) -> None:
     fmt     = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
