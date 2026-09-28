@@ -92,26 +92,95 @@ class TimestepKFACStats:
         self.n_tokens  = 0
 
 
+class FullMatrixKFACStats:
+    """
+    Accumulates full Kronecker-factor matrices for exact K-FAC OBS:
+      - A   : (1/N) X^T X    shape (d_in,  d_in)   -- input activation covariance
+      - G   : (1/N) g^T g    shape (d_out, d_out)   -- output gradient covariance
+
+    Memory footprint: d_in^2 + d_out^2 floats per layer per timestep.
+    For d=4096: ~64 MB per matrix.  Use with caution (aggregate across
+    timesteps before storing, or limit num_timesteps).
+    """
+    def __init__(self, device: torch.device):
+        self.device   = device
+        self.A        : Optional[torch.Tensor] = None   # (d_in,  d_in)
+        self.G        : Optional[torch.Tensor] = None   # (d_out, d_out)
+        self.n_tokens : int                    = 0
+
+    def accumulate_forward(self, inp: torch.Tensor) -> None:
+        inp = inp.detach()
+        if inp.dim() >= 3:
+            inp = inp.reshape(-1, inp.shape[-1])
+        inp = inp.float()
+        # A += X^T X  (d_in, d_in)
+        contrib = inp.t().mm(inp)
+        if self.A is None:
+            self.A = contrib
+        else:
+            self.A += contrib
+        self.n_tokens += inp.shape[0]
+
+    def accumulate_backward(self, grad_out: torch.Tensor) -> None:
+        grad_out = grad_out.detach()
+        if grad_out.dim() >= 3:
+            grad_out = grad_out.reshape(-1, grad_out.shape[-1])
+        grad_out = grad_out.float()
+        # G += g^T g  (d_out, d_out)
+        contrib = grad_out.t().mm(grad_out)
+        if self.G is None:
+            self.G = contrib
+        else:
+            self.G += contrib
+
+    def finalise(self) -> Dict[str, Optional[torch.Tensor]]:
+        n = max(self.n_tokens, 1)
+        return {
+            "A": (self.A / n).cpu() if self.A is not None else None,
+            "G": (self.G / n).cpu() if self.G is not None else None,
+        }
+
+    def reset(self) -> None:
+        self.A        = None
+        self.G        = None
+        self.n_tokens = 0
+
+
 class DiffusionKFACCollector:
     """
     Registers forward and backward hooks on all target Linear layers
     of a discrete diffusion language model (e.g. LLaDA Transformer).
+
+    Set full_matrix=True to accumulate full A and G covariance matrices
+    (required for K-FAC OBS weight reconstruction) instead of only diagonals.
+    Statistics are aggregated across ALL timesteps into a single matrix pair
+    to keep memory manageable.
     """
 
     def __init__(
         self,
-        model      : nn.Module,
-        layer_names: List[str],
-        device     : torch.device,
+        model       : nn.Module,
+        layer_names : List[str],
+        device      : torch.device,
+        full_matrix : bool = False,
     ):
         self.model        = model
         self.device       = device
         self.target_names = set(layer_names)
+        self.full_matrix  = full_matrix
         self._hooks       : list = []
         self._current_t   : int  = -1
+
+        # Per-timestep diagonal stats (always accumulated)
         self._stats: Dict[str, Dict[int, TimestepKFACStats]] = {
             n: {} for n in layer_names
         }
+
+        # Single aggregated full-matrix stats (only when full_matrix=True)
+        # Aggregated across all timesteps: A_agg, G_agg
+        self._full_stats: Dict[str, FullMatrixKFACStats] = {
+            n: FullMatrixKFACStats(device) for n in layer_names
+        } if full_matrix else {}
 
     def set_timestep(self, t: int) -> None:
         self._current_t = t
@@ -156,6 +225,8 @@ class DiffusionKFACCollector:
             t = self._current_t
             if t in self._stats[name]:
                 self._stats[name][t].accumulate_forward(inp[0], out)
+            if self.full_matrix and name in self._full_stats:
+                self._full_stats[name].accumulate_forward(inp[0])
         return hook
 
     def _bwd_hook(self, name: str):
@@ -166,6 +237,10 @@ class DiffusionKFACCollector:
                 g_in = grad_in[0] if (grad_in and len(grad_in) > 0 and grad_in[0] is not None) else None
                 if g_out is not None:
                     self._stats[name][t].accumulate_backward(g_in, g_out)
+            if self.full_matrix and name in self._full_stats:
+                g_out = grad_out[0] if (grad_out and len(grad_out) > 0 and grad_out[0] is not None) else None
+                if g_out is not None:
+                    self._full_stats[name].accumulate_backward(g_out)
         return hook
 
     def get_all(self) -> Dict[str, Dict[int, Dict[str, Optional[torch.Tensor]]]]:
@@ -179,6 +254,13 @@ class DiffusionKFACCollector:
                 result[name][t] = stats.finalise()
         return result
 
+    def get_full_matrices(self) -> Dict[str, Dict[str, Optional[torch.Tensor]]]:
+        """
+        Returns {layer_name: {"A": tensor(d_in,d_in), "G": tensor(d_out,d_out)}}
+        Only populated when full_matrix=True.
+        """
+        return {name: stats.finalise() for name, stats in self._full_stats.items()}
+
 
 
 # Don't assume, ask!
@@ -190,4 +272,4 @@ class DiffusionKFACCollector:
 # The above are actually supposed to calculate the variances, but we take square of the values. Why??
 # it calculates the raw second moment (mean of squares). It does this intentionally because (a) it aligns perfectly with the
 # definition of the Fisher Information Matrix, and (b) activations/gradients in LLMs are roughly zero-centered anyway, 
-# making the difference mathematically tiny, while saving compute. 
+# making the difference mathematically tiny, while saving compute.

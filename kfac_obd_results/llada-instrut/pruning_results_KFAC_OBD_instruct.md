@@ -10,7 +10,7 @@ Evaluation of temporal aggregation strategies under channel-level pruning across
 
 - **20% Sparsity**: *(actual sparsity: ~21.42%)*
 - **30% Equal Sparsity at All Layers**: *(actual sparsity: ~30.73%)*
-- **30% Global Sparsity**: *(actual sparsity: ~29.63% – 29.81%)*
+- **30% Global Sparsity**: *(actual sparsity: ~28.61% – 29.81%)*
 - **50% Sparsity**: *(actual sparsity: ~49.34%)*
 
 ### 20% Global Sparsity (Channel Level)
@@ -39,12 +39,18 @@ Evaluation of temporal aggregation strategies under channel-level pruning across
 
 ### 30% Global Sparsity (Channel Level)
 
-| Strategy | ARC-Easy | ARC-Challenge | PIQA | Winogrande | Average (4 tasks) |
+
+First 3 are with Sink-Aware, last 2 without sink aware.
+
+| Strategy | ARC-Easy | ARC-Challenge | PIQA | Winogrande | Average (4 tasks) 
 |:---|---:|---:|---:|---:|---:|
 | `Sink-Aware` *(Baseline)* | 71.75% | 38.20% | 69.55% | 67.40% | 61.73% |
 | `LLaDA-structure` *(Baseline)* | 69.07% | 37.80% | 68.34% | 66.30% | 60.38% |
-| `snr_weighted` | **64.10%** | 36.43% | **67.41%** | 62.04% | **57.49%** |
-| `max_pooling` | 61.62% | **36.52%** | 66.65% | **63.54%** | 57.08% |
+| `inv_linear` | 66.04% | 38.74% | 67.19% | **65.51%** | **59.37%** |
+| `max_pooling` | 66.67% | 39.42% | **68.12%** | 63.22% | 59.36% |
+| `snr_weighted` | **67.72%** | **40.36%** | 67.52% | 61.17% | 59.19% |
+| `snr_weighted (without sink aware)` | **64.10%** | 36.43% | **67.41%** | 62.04% | **57.49%** |
+| `max_pooling (without sink aware)` | 61.62% | **36.52%** | 66.65% | **63.54%** | 57.08% |
 
 ### 50% Global Sparsity (Channel Level)
 
@@ -64,9 +70,9 @@ Evaluation of temporal aggregation strategies under channel-level pruning across
 ### Key Observations across Sparsity Levels
 1. **Comparison with Sink-Aware Baseline**:
    - **At 30% Equal Sparsity**: The `Sink-Aware` baseline achieves **61.73%** 4-task average, outperforming `LLaDA-structure` (60.38%) and the best per-layer equal K-FAC OBD strategy (`snr_weighted`: 56.55%, `max_pooling`: 56.51%).
-   - **At 30% Global Sparsity**: Global sparsity allocation improves K-FAC OBD performance (`snr_weighted`: **57.49%**, `max_pooling`: 57.08%), with `snr_weighted` boosting ARC-Easy to **64.10%** and PIQA to **67.41%**.
+   - **At 30% Global Sparsity**: Combining Sink-Aware activation tracking with K-FAC OBD (`Sink-Aware + K-FAC OBD`) significantly boosts performance to **59.37%** (`inv_linear`), **59.36%** (`max_pooling`), and **59.19%** (`snr_weighted`), closing the gap to the pure Sink-Aware baseline to within ~2.36%. Noticeably, `snr_weighted` achieves **40.36% on ARC-Challenge**, outperforming the pure Sink-Aware baseline (38.20%) and LLaDA-structure (37.80%). Standard Global K-FAC OBD without Sink-Aware reaches 57.49% (`snr_weighted`).
    - **At 50% Sparsity**: The `Sink-Aware` baseline achieves **48.51%** 4-task average (ARC-E: 52.79%, ARC-C: 23.62%, PIQA: 60.37%, WinoG: 57.24%), outperforming `LLaDA-structure` (45.91%) and leading over the best K-FAC OBD strategies (`mean_plus_1p0std`: 44.42%, `snr_weighted`: 44.39%) by +4.09 percentage points.
-2. **Strategy Robustness**: Among temporal aggregation schemes for K-FAC OBD, `max_pooling` and `snr_weighted` consistently lead at 20% and 30% sparsity, while variance-aware `mean_plus_1p0std` and `snr_weighted` retain the most accuracy under aggressive 50% pruning.
+2. **Strategy Robustness**: Among temporal aggregation schemes for K-FAC OBD, `max_pooling`, `inv_linear`, and `snr_weighted` consistently lead at 20% and 30% sparsity, while variance-aware `mean_plus_1p0std` and `snr_weighted` retain the most accuracy under aggressive 50% pruning.
 
 ---
 
