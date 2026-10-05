@@ -1,5 +1,3 @@
-# core/registry.py
-
 from typing import Dict, Type, TYPE_CHECKING
 
 if TYPE_CHECKING:

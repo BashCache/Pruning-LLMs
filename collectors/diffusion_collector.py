@@ -1,9 +1,8 @@
 """
-Timestep-aware K-FAC statistics collector for discrete diffusion language models
-(LLaDA and compatible Transformer architectures).
+Timestep-aware K-FAC statistics collector for discrete diffusion language models.
 
-At each denoising timestep t, a fraction r(t) of input tokens are replaced
-with [MASK] tokens. We run forward + backward and accumulate:
+At each denoising timestep t, a fraction r(t) of input tokens are replaced with [MASK] tokens. 
+We run forward + backward and accumulate:
     A(t) = (1/N) X(t)^T X(t)       -- input activation covariance (d_in, d_in)
     G(t) = (1/N) dL/dH^T · dL/dH   -- gradient covariance         (d_out, d_out)
 
@@ -25,8 +24,6 @@ class TimestepKFACStats:
       - diag_WAW : (1/N) sum(out^2)           shape (d_out,)
       - diag_G   : (1/N) sum(grad_out^2)      shape (d_out,)
       - diag_WtGW: (1/N) sum(grad_in^2)       shape (d_in,)
-    
-    Memory footprint per layer is only a few KB instead of 800 MB!
     """
     def __init__(self, device: torch.device):
         self.device    = device
@@ -193,7 +190,6 @@ class DiffusionKFACCollector:
 
     @contextmanager
     def active(self):
-        """Context manager: hooks are live only inside this block."""
         self._register_hooks()
         try:
             yield self
@@ -244,9 +240,6 @@ class DiffusionKFACCollector:
         return hook
 
     def get_all(self) -> Dict[str, Dict[int, Dict[str, Optional[torch.Tensor]]]]:
-        """
-        Returns {layer_name: {timestep: stats_dict}}
-        """
         result = {}
         for name, ts_dict in self._stats.items():
             result[name] = {}
@@ -260,16 +253,3 @@ class DiffusionKFACCollector:
         Only populated when full_matrix=True.
         """
         return {name: stats.finalise() for name, stats in self._full_stats.items()}
-
-
-
-# Don't assume, ask!
-# H is approximated [A kronecker G]
-# diag_a and diag_g gives diag(H) = diag(A) * diag(G) input_activations and output_gradients
-# diag_waw and diag_wtgw gives ouput_activations and input_gradients. 
-# If diag_waw and giag_wtgw are used, then we need to finetune maybe
-
-# The above are actually supposed to calculate the variances, but we take square of the values. Why??
-# it calculates the raw second moment (mean of squares). It does this intentionally because (a) it aligns perfectly with the
-# definition of the Fisher Information Matrix, and (b) activations/gradients in LLMs are roughly zero-centered anyway, 
-# making the difference mathematically tiny, while saving compute.

@@ -37,7 +37,7 @@ class BasePruner(ABC):
         self.state : Dict[str, Any] = {}
 
     # ------------------------------------------------------------------ #
-    #  Step 1 – Prepare                                                    #
+    #  Step 1 – Prepare                                                  #
     # ------------------------------------------------------------------ #
     def prepare(self) -> None:
         """
@@ -50,25 +50,18 @@ class BasePruner(ABC):
             p.requires_grad_(False)
 
     # ------------------------------------------------------------------ #
-    #  Step 2 – Collect  (MUST override)                                  #
+    #  Step 2 – Collect  (MUST override)                #
     # ------------------------------------------------------------------ #
     @abstractmethod
     def collect(self, calibration_loader) -> None:
         """
         Run forward (and optionally backward) passes over calibration data.
         Store anything needed for scoring in self.state.
-
-        Examples
-        --------
-        Wanda      : input activations  -> self.state["act_norms"]
-        SparseGPT  : Hessians           -> self.state["hessians"]
-        LLM-Pruner : gradients          -> self.state["importance"]
-        SliceGPT   : covariance mats    -> self.state["covariances"]
         """
         ...
 
     # ------------------------------------------------------------------ #
-    #  Step 3 – Compute scores  (MUST override)                           #
+    #  Step 3 – Compute scores  (MUST override) #
     # ------------------------------------------------------------------ #
     @abstractmethod
     def compute_scores(self) -> Dict[str, torch.Tensor]:
@@ -106,7 +99,7 @@ class BasePruner(ABC):
             logger.debug(f"  {name}: sparsity = {achieved:.2%}")
 
     # ------------------------------------------------------------------ #
-    #  Step 5 – Post-process                                              #
+    #  Step 5 – Post-process                                       #
     # ------------------------------------------------------------------ #
     def post_process(self) -> None:
         """
@@ -117,7 +110,7 @@ class BasePruner(ABC):
         pass
 
     # ------------------------------------------------------------------ #
-    #  Step 6 – Cleanup                                                   #
+    #  Step 6 – Cleanup                                                 #
     # ------------------------------------------------------------------ #
     def cleanup(self) -> None:
         """Remove hooks, clear state, free GPU memory."""
@@ -126,7 +119,7 @@ class BasePruner(ABC):
         logger.debug("Pruner state cleared.")
 
     # ------------------------------------------------------------------ #
-    #  Shared helpers (available to all subclasses)                       #
+    #  Shared helpers                                                   #
     # ------------------------------------------------------------------ #
     def _get_prunable_layers(self) -> List[Tuple[str, nn.Module]]:
         """

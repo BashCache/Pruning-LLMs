@@ -26,18 +26,15 @@ class SparsityConfig:
     scope             : SparsityScope = SparsityScope.GLOBAL
     target_sparsity   : float         = 0.5
     layer_sparsity_map: Dict[str, float] = field(default_factory=dict)
-    # Structured-specific
     structured_dim    : int           = 0      # 0 = row, 1 = col
-    # Semi-structured (N:M)
-    n                 : int           = 2
-    m                 : int           = 4
 
 @dataclass
 class EvalConfig:
-    datasets: List[str] = field(default_factory=lambda: ["wikitext2", "c4"])
-    tasks   : List[str] = field(default_factory=lambda: ["piqa", "hellaswag"])
-    seq_len : int       = 2048
-    batch_size: int     = 8
+    datasets  : List[str]    = field(default_factory=lambda: ["wikitext2", "c4"])
+    tasks     : List[str]    = field(default_factory=lambda: ["piqa", "hellaswag"])
+    seq_len   : int          = 2048
+    batch_size: int          = 8
+    limit     : Optional[int] = None  
 
 @dataclass
 class PruningConfig:

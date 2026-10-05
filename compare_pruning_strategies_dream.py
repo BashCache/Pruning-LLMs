@@ -55,6 +55,7 @@ import json
 import logging
 import math
 import os
+import pickle
 import re
 import sys
 import time
@@ -68,30 +69,14 @@ import torch.nn.functional as F
 from tqdm import tqdm
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
-try:
-    from datasets import Dataset
-    _HAS_DATASETS = True
-except ImportError:
-    _HAS_DATASETS = False
+from datasets import Dataset
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
-try:
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    _HAS_MATPLOTLIB = True
-except ImportError:
-    _HAS_MATPLOTLIB = False
-
-try:
-    import lm_eval as _lm_eval_lib
-    from lm_eval.api.instance import Instance
-    from lm_eval.api.model import LM as _LM_base
-    _HAS_LM_EVAL = True
-except ImportError:
-    _lm_eval_lib = None  # type: ignore
-    _LM_base = object    # type: ignore
-    Instance = Any       # type: ignore
-    _HAS_LM_EVAL = False
+import lm_eval as _lm_eval_lib
+from lm_eval.api.instance import Instance
+from lm_eval.api.model import LM as _LM_base
 
 # Make project root importable
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -391,10 +376,7 @@ class DreamLM(_LM_base):
             }
 
         ds_list = [{"prefix": req.args[0], "target": req.args[1]} for req in requests]
-        if _HAS_DATASETS:
-            ds = Dataset.from_list(ds_list).map(_tok).with_format("torch")
-        else:
-            ds = [_tok(d) for d in ds_list]
+        ds = Dataset.from_list(ds_list).map(_tok).with_format("torch")
 
         out = []
         with torch.no_grad():
@@ -1293,9 +1275,6 @@ def _print_summary(results: Dict[str, Any], eval_datasets: List[str], lm_tasks: 
 
 def _plot_comparison(results: Dict[str, Any], output_path: str, eval_datasets: List[str], lm_tasks: List[str]) -> None:
     """Generate and save comparative bar charts of perplexity and downstream accuracy."""
-    if not _HAS_MATPLOTLIB:
-        return
-
     strat_names = list(results.keys())
     if not strat_names:
         return
@@ -1423,7 +1402,7 @@ def main() -> None:
         metrics: Dict[str, Any] = {}
 
         # Downstream multiple-choice tasks via DreamLM
-        if args.lm_eval_tasks and _HAS_LM_EVAL:
+        if args.lm_eval_tasks:
             try:
                 lm = _wrap_dream_for_lm_eval(
                     model=curr_model,
@@ -1476,7 +1455,6 @@ def main() -> None:
 
     if args.scores_pkl and os.path.isfile(args.scores_pkl):
         logger.info(f"    Loading pre-computed score store from {args.scores_pkl} …")
-        import pickle
         with open(args.scores_pkl, "rb") as f:
             data = pickle.load(f)
         if isinstance(data, PruningScoreStore):

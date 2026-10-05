@@ -37,6 +37,7 @@ import os
 import re
 import sys
 import time
+import traceback
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -44,18 +45,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-try:
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    _HAS_MATPLOTLIB = True
-except ImportError:
-    _HAS_MATPLOTLIB = False
+from safetensors.torch import save_file
 
-try:
-    import lm_eval as _lm_eval_lib
-except ImportError:
-    _lm_eval_lib = None  # type: ignore
+from lm_eval.api.model import LM as _LM_base
+import lm_eval as _lm_eval_lib
 
 # ── make project root importable ─────────────────────────────────────────── #
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -72,14 +65,9 @@ from metrics.efficiency import EfficiencyMetrics
 from utils.model_utils import load_llada_model_and_tokenizer
 from diffusion_eval_and_vis.eval_diffusion import (
     evaluate_perplexity,
-    _HAS_LM_EVAL,
     MASK_TOKEN_ID_DEFAULT,
+    LLaDiffusionLM as _LLaDiffusionLM,
 )
-
-try:
-    from diffusion_eval_and_vis.eval_diffusion import LLaDiffusionLM as _LLaDiffusionLM
-except Exception:
-    _LLaDiffusionLM = None  # type: ignore
 
 
 # ======================================================================== #
@@ -99,15 +87,6 @@ def _wrap_model_for_lm_eval(model, tokenizer, batch_size: int, mc_num: int, devi
     Tasks that require generate_until (e.g. gsm8k) are not compatible with
     diffusion MC log-likelihood scoring and must be excluded.
     """
-    if _LLaDiffusionLM is None:
-        raise RuntimeError("LLaDiffusionLM not available (lm_eval or eval_diffusion import failed).")
-
-    # Import the lm-eval LM base class so we can call its __init__
-    try:
-        from lm_eval.api.model import LM as _LM_base
-    except ImportError:
-        _LM_base = None
-
     lm = object.__new__(_LLaDiffusionLM)   # skip __init__ / from_pretrained
 
     # Properly initialise the lm-eval LM base class so the harness
@@ -1273,6 +1252,277 @@ def _zero_cols(module: nn.Module, keep_mask: torch.Tensor) -> None:
 
 
 # ======================================================================== #
+#  Global sparsity pruning                                                   #
+# ======================================================================== #
+
+def _apply_global_sparsity_pruning(
+    model          : nn.Module,
+    scores         : Dict[str, torch.Tensor],
+    prunable_layers: List[Tuple[str, nn.Module]],
+    global_sparsity: float,
+    coupling_mode  : str = "geometric",
+    attn_coupling_mode: str = "head",
+) -> Dict[str, float]:
+    """
+    Apply coupled structured pruning using a **single global score threshold**.
+
+    Key design: the threshold is computed from the EFFECTIVE score of each
+    pruning decision — the coupled MLP score (geometric mean of up/down),
+    per-head aggregated attention score, or individual layer score for unpaired
+    layers. Pooling these effective scores (not raw per-layer individual scores)
+    ensures the threshold and the keep-mask live in the same numerical space,
+    avoiding the bug where near-zero attention scores drag the threshold to ~0
+    while positive MLP coupled scores all pass unchecked.
+
+    Two-pass algorithm
+    ──────────────────
+    Pass 1: Walk every block, compute the effective score vector for each
+            pruning group (coupled MLP / attention head / individual), and
+            record (group_key → effective_score_1d).  Build a flat pool.
+    Pass 2: kthvalue → global threshold.  Re-walk the groups, apply threshold
+            to effective scores → keep-masks → zero weights.
+
+    Returns a dict mapping layer_name → actual fraction of units pruned.
+    """
+    resolved_sparsities: Dict[str, float] = {}
+
+    # ── Build 1-D score vectors for every layer ───────────────────────── #
+    layer_scores_1d: Dict[str, torch.Tensor] = {}
+    for name, _ in prunable_layers:
+        agg = scores.get(name)
+        if agg is None:
+            continue
+        is_col = _is_down_proj_layer(name) or _is_attn_out_layer(name)
+        score_1d = agg.mean(dim=0).float() if (agg.dim() == 2 and is_col) \
+               else agg.mean(dim=1).float() if agg.dim() == 2 \
+               else agg.float()
+        layer_scores_1d[name] = score_1d
+
+    if not layer_scores_1d:
+        logger.warning("[GlobalSparsity] No scores available — skipping pruning.")
+        return resolved_sparsities
+
+    # ── Model config (needed for attention head coupling) ─────────────── #
+    cfg        = getattr(model, "config", None)
+    n_heads    = getattr(cfg, "n_heads", getattr(cfg, "num_attention_heads", getattr(cfg, "n_head", 32)))
+    n_kv_heads = getattr(cfg, "n_kv_heads", getattr(cfg, "num_key_value_heads", n_heads)) or n_heads
+    g          = max(1, n_heads // n_kv_heads)
+
+    # ── Build block groups (same logic as coupled pruning) ────────────── #
+    blocks: Dict[str, List] = defaultdict(list)
+    for name, module in prunable_layers:
+        blocks[_get_block_prefix(name)].append((name, module))
+
+    # ─────────────────────────────────────────────────────────────────── #
+    #  PASS 1: Collect effective scores per pruning group                  #
+    # ─────────────────────────────────────────────────────────────────── #
+    # Each entry: (group_key, effective_score_1d, group_type)
+    # group_type in {"mlp", "head", "channel", "individual"}
+    group_records: List[Dict] = []
+    accounted: set = set()
+
+    for prefix, block_layers in blocks.items():
+        up_layers   = [(n, m) for n, m in block_layers if _is_up_proj_layer(n)]
+        down_layers = [(n, m) for n, m in block_layers if _is_down_proj_layer(n)]
+
+        # ── MLP group ────────────────────────────────────────────────── #
+        if up_layers and down_layers:
+            all_up   = [layer_scores_1d[n] for n, _ in up_layers   if n in layer_scores_1d]
+            all_down = [layer_scores_1d[n] for n, _ in down_layers if n in layer_scores_1d]
+
+            if all_up and all_down:
+                if coupling_mode == "sum":
+                    eff = torch.stack(all_up).sum(dim=0) + torch.stack(all_down).sum(dim=0)
+                else:
+                    avg_up   = torch.stack(all_up).mean(dim=0)
+                    avg_down = torch.stack(all_down).mean(dim=0)
+                    if avg_up.shape == avg_down.shape:
+                        if coupling_mode == "geometric":
+                            eff = torch.sqrt(torch.clamp(avg_up * avg_down, min=1e-12))
+                        elif coupling_mode == "harmonic":
+                            eff = (2.0 * avg_up * avg_down) / (avg_up + avg_down + 1e-12)
+                        else:
+                            eff = 0.5 * (avg_up + avg_down)
+                    else:
+                        eff = torch.stack(all_up).mean(dim=0)
+
+                group_records.append({
+                    "type"       : "mlp",
+                    "prefix"     : prefix,
+                    "eff_score"  : eff,
+                    "up_layers"  : up_layers,
+                    "down_layers": down_layers,
+                })
+                for n, _ in up_layers + down_layers:
+                    accounted.add(n)
+
+        # ── Attention group ───────────────────────────────────────────── #
+        if attn_coupling_mode in ("head", "channel"):
+            q_layers = [(n, m) for n, m in block_layers if _is_q_proj_layer(n)]
+            k_layers = [(n, m) for n, m in block_layers if _is_k_proj_layer(n)]
+            v_layers = [(n, m) for n, m in block_layers if _is_v_proj_layer(n)]
+            o_layers = [(n, m) for n, m in block_layers if _is_attn_out_layer(n)]
+
+            if q_layers and o_layers:
+                q_n = q_layers[0][0]
+                o_n = o_layers[0][0]
+                q_s = layer_scores_1d.get(q_n)
+                o_s = layer_scores_1d.get(o_n)
+
+                if q_s is not None and o_s is not None:
+                    d_model  = q_s.numel()
+                    head_dim = d_model // n_heads
+
+                    if attn_coupling_mode == "head":
+                        k_s = layer_scores_1d.get(k_layers[0][0]) if k_layers else None
+                        v_s = layer_scores_1d.get(v_layers[0][0]) if v_layers else None
+
+                        head_eff = torch.zeros(n_heads, device=q_s.device, dtype=q_s.dtype)
+                        for h in range(n_heads):
+                            c_s, c_e   = h * head_dim, (h + 1) * head_dim
+                            h_kv       = h // g
+                            kv_s, kv_e = h_kv * head_dim, (h_kv + 1) * head_dim
+                            head_eff[h] = (
+                                q_s[c_s:c_e].mean() + o_s[c_s:c_e].mean()
+                                + (k_s[kv_s:kv_e].mean() / g if k_s is not None else 0.0)
+                                + (v_s[kv_s:kv_e].mean() / g if v_s is not None else 0.0)
+                            )
+
+                        group_records.append({
+                            "type"    : "head",
+                            "prefix"  : prefix,
+                            "eff_score": head_eff,
+                            "head_dim": head_dim,
+                            "q_layers": q_layers,
+                            "k_layers": k_layers,
+                            "v_layers": v_layers,
+                            "o_layers": o_layers,
+                        })
+
+                    else:  # channel
+                        k_s_c = layer_scores_1d.get(k_layers[0][0]) if k_layers else None
+                        v_s_c = layer_scores_1d.get(v_layers[0][0]) if v_layers else None
+                        ch_eff = q_s + o_s
+                        if k_s_c is not None and k_s_c.shape == q_s.shape:
+                            ch_eff = ch_eff + k_s_c
+                        if v_s_c is not None and v_s_c.shape == q_s.shape:
+                            ch_eff = ch_eff + v_s_c
+
+                        group_records.append({
+                            "type"    : "channel",
+                            "prefix"  : prefix,
+                            "eff_score": ch_eff,
+                            "q_layers": q_layers,
+                            "k_layers": k_layers,
+                            "v_layers": v_layers,
+                            "o_layers": o_layers,
+                        })
+
+                    for n, _ in q_layers + k_layers + v_layers + o_layers:
+                        accounted.add(n)
+
+    # ── Remaining / unpaired layers ──────────────────────────────────── #
+    for name, module in prunable_layers:
+        if name in accounted or name not in layer_scores_1d:
+            continue
+        group_records.append({
+            "type"     : "individual",
+            "name"     : name,
+            "module"   : module,
+            "eff_score": layer_scores_1d[name],
+        })
+
+    # ─────────────────────────────────────────────────────────────────── #
+    #  Global threshold from effective-score pool                          #
+    # ─────────────────────────────────────────────────────────────────── #
+    all_eff_flat = torch.cat([rec["eff_score"].reshape(-1) for rec in group_records])
+    total_units  = all_eff_flat.numel()
+    n_prune      = max(0, int(math.floor(total_units * global_sparsity)))
+
+    if n_prune == 0:
+        logger.info("[GlobalSparsity] 0 units selected for pruning — nothing to do.")
+        return resolved_sparsities
+
+    threshold = torch.kthvalue(all_eff_flat, n_prune).values.item()
+    logger.info(
+        f"[GlobalSparsity] target={global_sparsity:.1%}  "
+        f"total_effective_units={total_units}  n_prune={n_prune}  "
+        f"global_threshold={threshold:.6g}"
+    )
+
+    # ─────────────────────────────────────────────────────────────────── #
+    #  PASS 2: Apply threshold to effective scores → zero weights          #
+    # ─────────────────────────────────────────────────────────────────── #
+    total_kept = 0
+
+    for rec in group_records:
+        eff  = rec["eff_score"]
+        mask = (eff > threshold)          # keep-mask on effective score
+        total_kept += mask.float().sum().item()
+        gtype = rec["type"]
+
+        if gtype == "mlp":
+            actual_sp = 1.0 - mask.float().mean().item()
+            for u_name, u_module in rec["up_layers"]:
+                _zero_rows(u_module, mask)
+                resolved_sparsities[u_name] = actual_sp
+            for d_name, d_module in rec["down_layers"]:
+                _zero_cols(d_module, mask)
+                resolved_sparsities[d_name] = actual_sp
+
+        elif gtype == "head":
+            hd       = rec["head_dim"]
+            h_keep   = mask               # (n_heads,) bool
+            actual_sp = 1.0 - h_keep.float().mean().item()
+
+            q_o_mask = h_keep.repeat_interleave(hd)
+            kv_keep  = torch.zeros(n_kv_heads, dtype=torch.bool, device=eff.device)
+            for h_kv in range(n_kv_heads):
+                kv_keep[h_kv] = h_keep[h_kv * g : (h_kv + 1) * g].any()
+            kv_mask = kv_keep.repeat_interleave(hd)
+
+            for q_n, q_m in rec["q_layers"]:
+                _zero_rows(q_m, q_o_mask)
+                resolved_sparsities[q_n] = actual_sp
+            for k_n, k_m in rec["k_layers"]:
+                _zero_rows(k_m, kv_mask)
+                resolved_sparsities[k_n] = actual_sp
+            for v_n, v_m in rec["v_layers"]:
+                _zero_rows(v_m, kv_mask)
+                resolved_sparsities[v_n] = actual_sp
+            for o_n, o_m in rec["o_layers"]:
+                _zero_cols(o_m, q_o_mask)
+                resolved_sparsities[o_n] = actual_sp
+
+        elif gtype == "channel":
+            actual_sp = 1.0 - mask.float().mean().item()
+            for q_n, q_m in rec["q_layers"]:
+                _zero_rows(q_m, mask)
+                resolved_sparsities[q_n] = actual_sp
+            for k_n, k_m in rec["k_layers"]:
+                _zero_rows(k_m, mask[:k_m.weight.shape[0]])
+                resolved_sparsities[k_n] = actual_sp
+            for v_n, v_m in rec["v_layers"]:
+                _zero_rows(v_m, mask[:v_m.weight.shape[0]])
+                resolved_sparsities[v_n] = actual_sp
+            for o_n, o_m in rec["o_layers"]:
+                _zero_cols(o_m, mask)
+                resolved_sparsities[o_n] = actual_sp
+
+        else:  # individual
+            actual_sp = 1.0 - mask.float().mean().item()
+            _zero_rows(rec["module"], mask)
+            resolved_sparsities[rec["name"]] = actual_sp
+
+    logger.info(
+        f"[GlobalSparsity] done — kept {total_kept:.0f}/{total_units} effective units "
+        f"({total_kept / total_units:.1%} kept, {1 - total_kept / total_units:.1%} pruned)"
+    )
+    return resolved_sparsities
+
+
+
+# ======================================================================== #
 #  Weight snapshot & restore                                                 #
 # ======================================================================== #
 
@@ -1341,6 +1591,7 @@ def _measure_layer_sparsity(model: nn.Module) -> Dict[str, float]:
             if total > 0:
                 layer_sparsity[name] = zero / total
     return layer_sparsity
+
 
 
 def _clone_raw_store(store: PruningScoreStore) -> PruningScoreStore:
@@ -1567,9 +1818,13 @@ def save_model(
                 cfg["mlp_hidden_size"] = new_intermediate_size
             if "intermediate_size" in cfg:
                 cfg["intermediate_size"] = new_intermediate_size
+            # Also store per-layer hidden sizes for heterogeneous global pruning
+            layer_sizes = {str(l_idx): len(torch.where(m)[0]) for l_idx, m in surviving_indices_per_layer.items()}
+            if layer_sizes:
+                cfg["mlp_hidden_sizes"] = layer_sizes
             with open(config_file, "w") as f:
                 json.dump(cfg, f, indent=2)
-            logger.info(f"    Updated config mlp_hidden_size to {new_intermediate_size}")
+            logger.info(f"    Updated config mlp_hidden_size to {new_intermediate_size} (and saved mlp_hidden_sizes for {len(layer_sizes)} layers)")
         except Exception as exc:
             logger.warning(f"    Could not update config.json: {exc}")
 
@@ -1585,7 +1840,6 @@ def save_model(
             except OSError:
                 pass
 
-    from safetensors.torch import save_file
     safetensors_path = os.path.join(output_dir, "model.safetensors")
     save_file(new_state_dict, safetensors_path, metadata={"format": "pt"})
     logger.info(f"    Physically shrunk model.safetensors saved to {output_dir}")
@@ -1615,13 +1869,18 @@ def parse_args() -> argparse.Namespace:
                    help="Optional path to pre-computed PruningScoreStore .pkl  "
                         "(if provided, raw score computation is skipped).")
     p.add_argument("--sparsity",        type=float, default=0.3,
-                   help="Default global target pruning ratio (fraction of neurons to prune).")
+                   help="Default per-layer target pruning ratio (fraction of neurons to prune per layer).")
+    p.add_argument("--global_sparsity",  type=float, default=None,
+                   help="When set, compute scores across ALL layers jointly and remove the bottom X%% "
+                        "globally (e.g. --global_sparsity 0.3 removes the least-important 30%% of "
+                        "structured units across the whole model). Overrides --sparsity for the "
+                        "threshold calculation while still respecting coupled MLP/Attention pruning.")
     p.add_argument("--layer_sparsity",  nargs="*", default=None,
                    help="Layerwise or blockwise target sparsity specifications. "
                         "Can be a path to a JSON file, an inline JSON string "
                         "(e.g. '{\"layers.0\": 0.2, \"layers.1\": 0.4}'), "
                         "or key=value pairs (e.g. 0=0.2 1=0.4 or up_proj=0.25). "
-                        "Overrides --sparsity for matching layers/blocks.")
+                        "Overrides --sparsity for matching layers/blocks. Ignored when --global_sparsity is set.")
     p.add_argument("--total_timesteps", type=int,   default=1000,
                    help="Total diffusion timesteps T (for weight schedules).")
     p.add_argument("--eval_datasets",   nargs="+",  default=["wikitext2", "c4"],
@@ -1724,35 +1983,31 @@ def main() -> None:
 
         # lm-eval downstream tasks  (uses MC diffusion scoring via LLaDiffusionLM)
         if args.lm_eval_tasks:
-            if not _HAS_LM_EVAL or _lm_eval_lib is None or _LLaDiffusionLM is None:
-                logger.warning("lm_eval / LLaDiffusionLM not available – skipping task evaluation.")
-            else:
-                try:
-                    lm = _wrap_model_for_lm_eval(
-                        model      = model,
-                        tokenizer  = tokenizer,
-                        batch_size = args.lm_eval_batch_size,
-                        mc_num     = args.mc_num,
-                        device     = args.device,
-                        steps      = args.lm_eval_steps,
-                    )
-                    task_results = _lm_eval_lib.simple_evaluate(
-                        model       = lm,
-                        tasks       = args.lm_eval_tasks,
-                        num_fewshot = 0,
-                        limit       = args.lm_eval_limit,
-                        log_samples = False,
-                    )
-                    if task_results is None:
-                        logger.warning("  lm_eval returned None (non-rank-0 process or silent failure) – skipping.")
-                    else:
-                        for task, metrics in task_results.get("results", {}).items():
-                            acc = metrics.get("acc,none", metrics.get("acc", float("nan")))
-                            res[f"acc_{task}"] = acc
-                            logger.info(f"  {task}: acc={acc:.4f}")
-                except Exception as exc:
-                    import traceback
-                    logger.error(f"  lm_eval error: {exc}\n{traceback.format_exc()}")
+            try:
+                lm = _wrap_model_for_lm_eval(
+                    model      = model,
+                    tokenizer  = tokenizer,
+                    batch_size = args.lm_eval_batch_size,
+                    mc_num     = args.mc_num,
+                    device     = args.device,
+                    steps      = args.lm_eval_steps,
+                )
+                task_results = _lm_eval_lib.simple_evaluate(
+                    model       = lm,
+                    tasks       = args.lm_eval_tasks,
+                    num_fewshot = 0,
+                    limit       = args.lm_eval_limit,
+                    log_samples = False,
+                )
+                if task_results is None:
+                    logger.warning("  lm_eval returned None (non-rank-0 process or silent failure) – skipping.")
+                else:
+                    for task, metrics in task_results.get("results", {}).items():
+                        acc = metrics.get("acc,none", metrics.get("acc", float("nan")))
+                        res[f"acc_{task}"] = acc
+                        logger.info(f"  {task}: acc={acc:.4f}")
+            except Exception as exc:
+                logger.error(f"  lm_eval error: {exc}\n{traceback.format_exc()}")
 
         return res
 
@@ -1847,16 +2102,32 @@ def main() -> None:
 
         # Apply pruning in-place
         t0 = time.time()
-        layer_sparsity_map = _parse_layer_sparsity_arg(args.layer_sparsity)
-        resolved_target_sp = _apply_coupled_structured_pruning(
-            model,
-            aggregated,
-            prunable_layers,
-            args.sparsity,
-            coupling_mode=args.coupling_mode,
-            layer_sparsity_map=layer_sparsity_map,
-            attn_coupling_mode=args.attn_coupling_mode,
-        )
+        if args.global_sparsity is not None:
+            # ── Global-threshold pruning: pool scores across ALL layers ── #
+            logger.info(
+                f"    [global_sparsity={args.global_sparsity:.1%}] "
+                "Computing single threshold across all layers …"
+            )
+            resolved_target_sp = _apply_global_sparsity_pruning(
+                model,
+                aggregated,
+                prunable_layers,
+                global_sparsity=args.global_sparsity,
+                coupling_mode=args.coupling_mode,
+                attn_coupling_mode=args.attn_coupling_mode,
+            )
+        else:
+            # ── Per-layer pruning (original behaviour) ────────────────── #
+            layer_sparsity_map = _parse_layer_sparsity_arg(args.layer_sparsity)
+            resolved_target_sp = _apply_coupled_structured_pruning(
+                model,
+                aggregated,
+                prunable_layers,
+                args.sparsity,
+                coupling_mode=args.coupling_mode,
+                layer_sparsity_map=layer_sparsity_map,
+                attn_coupling_mode=args.attn_coupling_mode,
+            )
         actual_sp = _measure_sparsity(model)
         layer_sp = _measure_layer_sparsity(model)
         pruned_layer_names = [ln for ln, sp in layer_sp.items() if sp > 0.0]
@@ -1865,6 +2136,11 @@ def main() -> None:
             f"actual global sparsity: {actual_sp:.2%}  |  "
             f"pruned layers: {len(pruned_layer_names)}"
         )
+
+        # ── Save physically shrunk pruned model if requested ─────────── #
+        if args.save_model:
+            strat_out_dir = os.path.join(args.output_dir, f"model_{name}")
+            save_model(model, strat_out_dir, tokenizer=tokenizer, save=args.save_model)
 
         # Evaluate using eval_diffusion
         logger.info("    Evaluating …")
@@ -1879,19 +2155,14 @@ def main() -> None:
 
         results[name] = {
             **ppl_res,
-            "actual_sparsity_global": actual_sp,
-            "pruned_layers"         : pruned_layer_names,
-            "target_layer_sparsity" : {ln: round(sp, 6) for ln, sp in resolved_target_sp.items()},
-            "layer_sparsity"        : {ln: round(sp, 6) for ln, sp in layer_sp.items() if sp > 0.0},
-            "eval_time_s"           : round(eval_t, 2),
-            "strategy_method"       : strat_cfg["method"],
-            "strategy_kwargs"       : strat_cfg.get("kwargs", {}),
+            "actual_sparsity_global" : actual_sp,
+            "pruned_layers"          : pruned_layer_names,
+            "target_layer_sparsity"  : {ln: round(sp, 6) for ln, sp in resolved_target_sp.items()},
+            "layer_sparsity"         : {ln: round(sp, 6) for ln, sp in layer_sp.items() if sp > 0.0},
+            "eval_time_s"            : round(eval_t, 2),
+            "strategy_method"        : strat_cfg["method"],
+            "strategy_kwargs"        : strat_cfg.get("kwargs", {}),
         }
-
-        # ── Save physically shrunk pruned model if requested ─────────── #
-        if args.save_model:
-            strat_out_dir = os.path.join(args.output_dir, f"model_{name}")
-            save_model(model, strat_out_dir, tokenizer=tokenizer, save=args.save_model)
 
         # Restore weights before the next strategy
         logger.info("    Restoring clean weights …")

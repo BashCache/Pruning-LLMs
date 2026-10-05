@@ -17,45 +17,20 @@ from metrics.sparsity   import SparsityMetrics
 from strategies         import get_strategy
 from utils.model_utils  import load_model_and_tokenizer, save_model
 from export.serializer  import Serializer
-
 # Trigger method registration
 import methods  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
-
 class PruningPipeline:
     """
     Orchestrates the full pruning lifecycle.
-
-    Fixed stages (never change):
-        1.  Load model + tokenizer
-        2.  Baseline evaluation
-        3.  Load calibration data
-        4.  Instantiate pruner  <-- ONLY this changes per method
-        5.  prepare()
-        6.  collect()
-        7.  compute_scores()
-        8.  apply_pruning()
-        9.  post_process()
-        10. cleanup()
-        11. Evaluate pruned model
-        12. Report delta
-        13. Save
-
-    To add a new pruning method:
-        1. Create methods/my_method.py
-        2. Decorate the class with @registry.register("my_method")
-        3. Override only what differs from BasePruner
-        4. Import in methods/__init__.py
-        5. Set config.method = "my_method"
     """
 
     def __init__(self, config: PruningConfig):
         self.config  = config
         self.results : Dict[str, Any] = {}
 
-    # ------------------------------------------------------------------ #
     def run(self) -> Tuple[nn.Module, Dict[str, Any]]:
         self._set_seed()
 
@@ -125,14 +100,13 @@ class PruningPipeline:
             logger.info("[+] Evaluating sparse-reloaded model ...")
             try:
                 sparse_model = Serializer.load_sparse_weights(
-                    model       = model,          # reuse same arch; weights will be overwritten
+                    model       = model, 
                     output_dir  = self.config.output_dir,
                     device      = self.config.device,
                 )
                 sparse_evaluator = Evaluator(sparse_model, tokenizer, self.config)
                 self.results["sparse_eval"] = sparse_evaluator.evaluate_all()
                 self._log_results("SPARSE (reloaded)", self.results["sparse_eval"])
-                # free the copy so GPU memory isn't held by both models
                 del sparse_model
                 torch.cuda.empty_cache()
             except Exception as exc:
@@ -164,11 +138,10 @@ class PruningPipeline:
             if key not in pruned:
                 continue
             p = pruned[key]
-            d = p - b
             row = f"  {key:<40s}  {b:>10.4f}  {p:>10.4f}"
             if sparse_eval and key in sparse_eval:
                 s = sparse_eval[key]
-                diff_sp = s - p   # sparse vs pruned-dense (should be ~0)
+                diff_sp = s - p 
                 row += f"  {s:>10.4f}  (Δ sparse-dense: {diff_sp:+.4f})"
             logger.info(row)
 

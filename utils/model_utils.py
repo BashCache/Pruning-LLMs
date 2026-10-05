@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 from transformers import AutoConfig, AutoModel, AutoModelForCausalLM, AutoTokenizer, PreTrainedModel
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
+from safetensors import safe_open
 
 logger = logging.getLogger(__name__)
 
@@ -73,9 +74,8 @@ def _llada_compat_patches(model_path: str) -> None:
 
             if not layer_hidden_sizes and os.path.isdir(model_path):
                 st_path = os.path.join(model_path, "model.safetensors")
-                if os.path.isfile(st_path):
+                if os.path.isfile(st_path) and safe_open is not None:
                     try:
-                        from safetensors import safe_open
                         with safe_open(st_path, framework="pt") as sf:
                             for k in sf.keys():
                                 if ".ff_out.weight" in k:

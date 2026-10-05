@@ -100,12 +100,13 @@ def parse_args() -> argparse.Namespace:
     model_g.add_argument(
         "--method",
         default="kfac_obd_diffusion",
-        choices=["kfac_obd_diffusion", "kfac_obd_trajectory", "kfac_obs_diffusion"],
+        choices=["kfac_obd_diffusion", "kfac_obd_trajectory", "kfac_obs_diffusion", "kfac_obd_iterative"],
         help=(
             "Pruning method to use. "
             "'kfac_obd_diffusion' = independent noise sampling (teacher forcing); "
             "'kfac_obd_trajectory' = inference-trajectory-following collection; "
-            "'kfac_obs_diffusion' = full Kronecker-factored OBS with weight reconstruction."
+            "'kfac_obs_diffusion' = full Kronecker-factored OBS with weight reconstruction; "
+            "'kfac_obd_iterative' = multi-round iterative K-FAC OBD pruning."
         ),
     )
     model_g.add_argument(
@@ -164,6 +165,12 @@ def parse_args() -> argparse.Namespace:
             "Dimension to prune: 0 = rows (output neurons), "
             "1 = columns (input neurons), -1 = both (joint 2D structured)."
         ),
+    )
+    sparse_g.add_argument(
+        "--num_rounds",
+        type=int,
+        default=1,
+        help="Number of iterative pruning rounds (default: 1 for single-shot, >1 for iterative).",
     )
     sparse_g.add_argument(
         "--n",
@@ -296,6 +303,35 @@ def parse_args() -> argparse.Namespace:
         metavar="λ",
         help="Damping coefficient for Hessian inversion.",
     )
+    kfac_g.add_argument(
+        "--full_matrix",
+        action="store_true",
+        default=False,
+        help=(
+            "Also accumulate full K-FAC matrices A (d_in×d_in) and G (d_out×d_out) "
+            "aggregated across all calibration timesteps. Required for true "
+            "EigenDamage pruning in compare_2.py (--full_kfac_store). "
+            "WARNING: adds ~24 GB disk usage for LLaDA-8B."
+        ),
+    )
+    kfac_g.add_argument(
+        "--kfac_save_path",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Path to save the per-timestep diagonal KFAC store (.pt). "
+            "Defaults to <output_dir>/kfac_store_diag.pt."
+        ),
+    )
+    kfac_g.add_argument(
+        "--full_kfac_save_path",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Path to save the full-matrix KFAC store (.pt) when --full_matrix is set. "
+            "Defaults to <output_dir>/kfac_store_full_matrices.pt."
+        ),
+    )
 
     # ── Layer selection ───────────────────────────────────────────────── #
     layer_g = p.add_argument_group("Layer selection")
@@ -396,9 +432,21 @@ def build_config(args: argparse.Namespace) -> PruningConfig:
         score_dir = os.path.join(args.output_dir, "scores")
 
     # ── method_kwargs (everything LLaDA-specific) ─────────────────────── #
+
+    # Resolve default save paths relative to output_dir
+    kfac_save_path      = args.kfac_save_path
+    full_kfac_save_path = args.full_kfac_save_path
+    if kfac_save_path is None:
+        kfac_save_path = os.path.join(args.output_dir, "kfac_store_diag.pt")
+    if full_kfac_save_path is None:
+        full_kfac_save_path = os.path.join(args.output_dir, "kfac_store_full_matrices.pt")
+
     method_kwargs = {
         # K-FAC
-        "damp"             : args.damp,
+        "damp"                : args.damp,
+        "full_matrix"         : args.full_matrix,
+        "kfac_save_path"      : kfac_save_path,
+        "full_kfac_save_path" : full_kfac_save_path,
         # Timestep schedule
         "num_timesteps"    : args.num_timesteps,
         "timestep_strategy": args.timestep_strategy,
@@ -406,6 +454,8 @@ def build_config(args: argparse.Namespace) -> PruningConfig:
         "mask_schedule"    : args.mask_schedule,
         # Timestep score aggregation
         "agg_method"       : args.agg_method,
+        "strategy"         : args.agg_method,
+        "num_rounds"       : args.num_rounds,
         "alpha_min"        : args.alpha_min,
         "alpha_max"        : args.alpha_max,
         "mv_lambda"        : args.mv_lambda,
@@ -423,9 +473,10 @@ def build_config(args: argparse.Namespace) -> PruningConfig:
     if args.mask_token_id is not None:
         method_kwargs["mask_token_id"] = args.mask_token_id
 
+    method_name = "kfac_obd_iterative" if args.num_rounds > 1 else args.method
     return PruningConfig(
         # ── core ──────────────────────────────────────────────────────── #
-        method             = args.method,
+        method             = method_name,
         model_name_or_path = args.model,
         device             = args.device,
         dtype              = args.dtype,
@@ -515,8 +566,8 @@ def build_calibration_loader(args: argparse.Namespace, tokenizer):
 def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
+    torch.manual_seed(see.d)
+    if torch.cuda.is_avail0able():
         torch.cuda.manual_seed_all(seed)
     logger.debug(f"Global seed set to {seed}.")
 
@@ -536,7 +587,7 @@ def run(args: argparse.Namespace) -> None:
     # ── 3. Baseline evaluation ────────────────────────────────────────── #
     logger.info("[2/8] Baseline evaluation ...")
     evaluator        = Evaluator(model, tokenizer, config)
-    # baseline_results = {}
+    baseline_results = {}   # initialized; uncomment below to run baseline eval
     # baseline_results = evaluator.evaluate_all()
     # baseline_results["efficiency"] = EfficiencyMetrics.measure(
     #     model, device=args.device
@@ -548,28 +599,31 @@ def run(args: argparse.Namespace) -> None:
     cal_loader = build_calibration_loader(args, tokenizer)
 
     # ── 5. Instantiate pruner ─────────────────────────────────────────── #
-    logger.info(f"[4/8] Instantiating K-FAC pruner with method {args.method} ...")
-    pruner_cls = registry.get(args.method)
+    method_name = config.method
+    logger.info(f"[4/8] Instantiating K-FAC pruner with method {method_name} ...")
+    pruner_cls = registry.get(method_name)
     pruner     = pruner_cls(model, config)
 
-    # ── 6. Prepare ────────────────────────────────────────────────────── #
-    logger.info("[5/8] Preparing pruner ...")
-    pruner.prepare()
+    # ── 6-9. Pruning lifecycle ────────────────────────────────────────── #
+    if method_name == "kfac_obd_iterative" or hasattr(pruner, "run_iterative_pruning"):
+        logger.info(f"[5/8] Running multi-round iterative K-FAC OBD pruning ({args.num_rounds} rounds) ...")
+        pruner.run_iterative_pruning(cal_loader)
+        pruner.cleanup()
+    else:
+        logger.info("[5/8] Preparing pruner ...")
+        pruner.prepare()
 
-    # ── 7. Collect K-FAC statistics ───────────────────────────────────── #
-    logger.info("[6/8] Collecting K-FAC statistics across timesteps ...")
-    pruner.collect(cal_loader)
+        logger.info("[6/8] Collecting K-FAC statistics across timesteps ...")
+        pruner.collect(cal_loader)
 
-    # ── 8. Compute OBD scores ─────────────────────────────────────────── #
-    logger.info("[7/8] Computing OBD scores and generating visualisations ...")
-    scores = pruner.compute_scores()
+        logger.info("[7/8] Computing OBD scores and generating visualisations ...")
+        scores = pruner.compute_scores()
 
-    # ── 9. Apply pruning ──────────────────────────────────────────────── #
-    logger.info("[8/8] Applying structural pruning ...")
-    strategy = get_strategy(config)
-    pruner.apply_pruning(scores, strategy)
-    pruner.post_process()
-    pruner.cleanup()
+        logger.info("[8/8] Applying structural pruning ...")
+        strategy = get_strategy(config)
+        pruner.apply_pruning(scores, strategy)
+        pruner.post_process()
+        pruner.cleanup()
 
     # ── 10. Post-prune evaluation ─────────────────────────────────────── #
     logger.info("Post-pruning evaluation ...")

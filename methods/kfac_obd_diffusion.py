@@ -57,7 +57,6 @@ from data.diffusion_calibration import (
     masking_ratio,
 )
 from metrics.diffusion_pruning_score_store import PruningScoreStore
-from visualization.score_visualizer import save_all
 from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
@@ -346,8 +345,20 @@ class KFACOBDDiffusionPruner(BasePruner):
         for n in layer_names:
             logger.info(f"    - {n}")
 
+        # Read full_matrix flag (True = also accumulate A/G matrices for EigenDamage)
+        self.full_matrix = bool(self._get_arg("full_matrix", False))
+        self._kfac_save_path      = self._get_arg("kfac_save_path", None)
+        self._full_kfac_save_path = self._get_arg("full_kfac_save_path", None)
+
+        if self.full_matrix:
+            logger.info(
+                "  [KFACOBDDiff] full_matrix=True: will also accumulate full "
+                "A (d_in×d_in) and G (d_out×d_out) matrices for EigenDamage."
+            )
+
         self._collector = DiffusionKFACCollector(
-            self.model, layer_names, self.device
+            self.model, layer_names, self.device,
+            full_matrix=self.full_matrix,
         )
 
         # Extract config values using config args
@@ -481,7 +492,7 @@ class KFACOBDDiffusionPruner(BasePruner):
             f"  [KFACOBDDiff] Collection complete. "
             f"(layer × timestep) entries: {n_layer_ts}"
         )
-        
+
         # Calculate and log the size of _kfac_store
         total_bytes = 0
         for ts_dict in self._kfac_store.values():
@@ -490,11 +501,34 @@ class KFACOBDDiffusionPruner(BasePruner):
                     if t is not None:
                         total_bytes += t.element_size() * t.nelement()
         logger.info(f"  [KFACOBDDiff] _kfac_store memory footprint: {total_bytes / (1024**2):.2f} MB")
-        
-        # Save to disk before pruning
-        save_path = "kfac_store_activations_gradients_backup_2048_ctxlength_256timesteps.pt"
-        torch.save(self._kfac_store, save_path)
-        logger.info(f"  [KFACOBDDiff] Saved _kfac_store to {save_path}")
+
+        # ── Save diagonal KFAC store ──────────────────────────────────────── #
+        diag_save_path = getattr(self, "_kfac_save_path", None)
+        if not diag_save_path:
+            diag_save_path = "kfac_store_activations_gradients_backup_2048_ctxlength_64timesteps_flare.pt"
+        os.makedirs(os.path.dirname(os.path.abspath(diag_save_path)), exist_ok=True)
+        torch.save(self._kfac_store, diag_save_path)
+        logger.info(f"  [KFACOBDDiff] Diagonal KFAC store saved → {diag_save_path}")
+
+        # ── Save full-matrix KFAC store (EigenDamage) ──────────────────── #
+        if getattr(self, "full_matrix", False):
+            full_mats = self._collector.get_full_matrices()
+            full_bytes = 0
+            for layer_mats in full_mats.values():
+                for mat in layer_mats.values():
+                    if mat is not None:
+                        full_bytes += mat.element_size() * mat.nelement()
+            logger.info(
+                f"  [KFACOBDDiff] Full-matrix store size: "
+                f"{full_bytes / (1024**3):.2f} GB  ({len(full_mats)} layers)"
+            )
+            full_save_path = getattr(self, "_full_kfac_save_path", None)
+            if not full_save_path:
+                full_save_path = "kfac_store_full_matrices.pt"
+            os.makedirs(os.path.dirname(os.path.abspath(full_save_path)), exist_ok=True)
+            torch.save(full_mats, full_save_path)
+            logger.info(f"  [KFACOBDDiff] Full-matrix KFAC store saved → {full_save_path}")
+
 
     # ------------------------------------------------------------------ #
     #  Step 3 – Compute scores                                           #
@@ -562,13 +596,6 @@ class KFACOBDDiffusionPruner(BasePruner):
             store_path = os.path.join(self.score_dir, "pruning_scores_INVERSE.pkl")
             self.score_store.save(store_path)
             logger.info(f"  [KFACOBDDiff] Score store saved: {store_path}")
-
-            viz_dir = os.path.join(self.score_dir, "visualizations")
-            save_all(
-                self.score_store,
-                output_dir         = viz_dir,
-                layers_for_heatmap = self.viz_layers,
-            )
 
         return self.score_store.all_aggregated()
 

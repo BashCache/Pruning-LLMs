@@ -62,6 +62,7 @@ import json
 import logging
 import math
 import os
+import pickle
 import random
 import sys
 import time
@@ -136,12 +137,7 @@ from compare_pruning_strategies_dream import (
     _measure_sparsity,
 )
 
-try:
-    import lm_eval as _lm_eval_lib
-    _HAS_LM_EVAL = True
-except ImportError:
-    _lm_eval_lib = None
-    _HAS_LM_EVAL = False
+import lm_eval as _lm_eval_lib
 
 logger = logging.getLogger(__name__)
 
@@ -396,7 +392,7 @@ def evaluate_dream_model(
     results: Dict[str, Any] = {}
 
     # 1. Downstream tasks (arc_easy, arc_challenge, piqa, winogrande)
-    if eval_tasks and _HAS_LM_EVAL:
+    if eval_tasks:
         logger.info(f"Evaluating downstream tasks: {eval_tasks} (limit={eval_limit}) ...")
         try:
             lm = _wrap_dream_for_lm_eval(
@@ -636,7 +632,6 @@ def main() -> None:
 
     if args.scores_pkl and os.path.isfile(args.scores_pkl):
         logger.info(f"[3/7] Loading pre-computed scores from {args.scores_pkl} ...")
-        import pickle
         with open(args.scores_pkl, "rb") as f:
             data = pickle.load(f)
         if isinstance(data, PruningScoreStore):

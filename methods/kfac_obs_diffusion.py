@@ -20,16 +20,21 @@ where:
 Kronecker-OBS Saliency & Weight Reconstruction
 -----------------------------------------------
 Removing ROW r  (output neuron r, structured output pruning):
-    Saliency:  L_r = 0.5 * θ_r^T A θ_r / [G^{-1}]_{rr}
-    Update:    ΔW = -(G^{-1} e_r ⊗ θ_r) / [G^{-1}]_{rr}
-                 → in matrix form:
-                   ΔW_{ij} = -G^{-1}_{ir} * W_{rj} / [G^{-1}]_{rr}  for i≠r
+    Saliency:  L_r = 0.5 * W[r,:] @ A @ W[r,:].T / G_inv[r,r]
+    Update:    ΔW[i,:] -= (G_inv[i,r] / G_inv[r,r]) * W[r,:]   for all i
 
 Removing COLUMN c  (input neuron c, structured input pruning):
-    Saliency:  L_c = 0.5 * θ_c^T G θ_c / [A^{-1}]_{cc}
-    Update:    ΔW = -(θ_c ⊗ A^{-1} e_c) / [A^{-1}]_{cc}
-                 → in matrix form:
-                   ΔW_{ij} = -W_{ic} * A^{-1}_{cj} / [A^{-1}]_{cc}  for j≠c
+    Saliency:  L_c = 0.5 * W[:,c].T @ G @ W[:,c] / A_inv[c,c]
+    Update:    ΔW[:,j] -= W[:,c] * (A_inv[c,j] / A_inv[c,c])   for all j
+
+Weight updates are applied greedily in ascending saliency order (lowest-damage
+units pruned first, with reconstruction reducing damage for remaining units).
+
+Implementation note
+-------------------
+Full A (d_in x d_in) and G (d_out x d_out) matrices are accumulated across ALL
+calibration timesteps (aggregated, not stored per timestep) via the
+DiffusionKFACCollector's full_matrix=True mode.
 """
 
 import logging
@@ -52,7 +57,6 @@ from data.diffusion_calibration import (
     masking_ratio,
 )
 from metrics.diffusion_pruning_score_store import PruningScoreStore
-from visualization.score_visualizer import save_all
 from methods.kfac_obd_diffusion import (
     _llada_loss,
     _kfac_obd_row_scores,
@@ -60,8 +64,17 @@ from methods.kfac_obd_diffusion import (
     _kfac_obd_2d_scores,
     UP_PROJ_KEYWORDS,
     DOWN_PROJ_KEYWORDS,
+    ATTN_Q_KEYWORDS,
+    ATTN_K_KEYWORDS,
+    ATTN_V_KEYWORDS,
+    ATTN_OUT_KEYWORDS,
+    ALL_BLOCK_KEYWORDS,
     _is_up_proj_layer,
     _is_down_proj_layer,
+    _is_q_proj_layer,
+    _is_k_proj_layer,
+    _is_v_proj_layer,
+    _is_attn_out_layer,
     _get_block_prefix,
 )
 from tqdm import tqdm
@@ -83,7 +96,6 @@ def _build_timestep_weights(
     """Compute normalised per-timestep weights for score aggregation."""
     T_max = float(max(timesteps)) if timesteps else float(T_total)
     w: Dict[int, float] = {}
-
     for t in timesteps:
         r = max(0.0, 1.0 - float(t) / T_max)
         if tag == "sum":
@@ -101,17 +113,116 @@ def _build_timestep_weights(
         elif tag == "cosine_decay":
             w[t] = 0.5 * (1.0 + math.cos(math.pi * float(t) / T_max))
         elif tag in ("log_decay", "log_weighted", "weighted", "log"):
-            log_T   = math.log(T_total) if T_total > 1 else 1.0
-            t_term  = max(1.0, float(T_total - t + 1))
-            w[t]    = alpha_min + ((alpha_max - alpha_min) / log_T) * math.log(t_term)
+            log_T  = math.log(T_total) if T_total > 1 else 1.0
+            t_term = max(1.0, float(T_total - t + 1))
+            w[t]   = alpha_min + ((alpha_max - alpha_min) / log_T) * math.log(t_term)
         elif tag == "snr":
             w[t] = max(0.0, float(T_max - t) / (float(t) + 10.0))
         else:
             logger.warning(f"[KFAC-OBS] Unknown weight tag '{tag}', falling back to 'sum'.")
             w[t] = 1.0
-
     total = sum(w.values()) or 1.0
     return {t: v / total for t, v in w.items()}
+
+
+# ======================================================================== #
+#  Exact K-FAC OBS score + weight reconstruction                            #
+# ======================================================================== #
+
+def _safe_inv(M: torch.Tensor, damp: float) -> torch.Tensor:
+    """
+    Damped inversion of a symmetric PSD matrix M.
+    Adds damp * ||M||_F / d * I for scale-relative damping,
+    then inverts via Cholesky. Falls back to torch.linalg.inv.
+    """
+    d = M.shape[0]
+    # Scale-relative damping: avoids over/under-damping across layers
+    scale = M.norm(p="fro").item() / d + 1e-8
+    M_d = M + (damp * scale) * torch.eye(d, dtype=M.dtype, device=M.device)
+    try:
+        L = torch.linalg.cholesky(M_d)
+        return torch.cholesky_inverse(L)
+    except Exception:
+        return torch.linalg.inv(M_d)
+
+
+def _obs_row_saliencies(
+    W     : torch.Tensor,   # (d_out, d_in)
+    A     : torch.Tensor,   # (d_in,  d_in)
+    G_inv : torch.Tensor,   # (d_out, d_out)  pre-computed G^{-1}
+) -> torch.Tensor:
+    """
+    Exact K-FAC OBS row saliency for each output neuron r:
+        L_r = 0.5 * W[r,:] @ A @ W[r,:].T / G_inv[r,r]
+    Returns shape (d_out,).
+    """
+    WA       = W.float() @ A.float()             # (d_out, d_in)
+    WAW_diag = (WA * W.float()).sum(dim=1)        # (d_out,)
+    denom    = G_inv.diag().clamp(min=1e-12)      # (d_out,)
+    return 0.5 * WAW_diag / denom
+
+
+def _obs_col_saliencies(
+    W     : torch.Tensor,   # (d_out, d_in)
+    G     : torch.Tensor,   # (d_out, d_out)
+    A_inv : torch.Tensor,   # (d_in,  d_in)   pre-computed A^{-1}
+) -> torch.Tensor:
+    """
+    Exact K-FAC OBS column saliency for each input neuron c:
+        L_c = 0.5 * W[:,c].T @ G @ W[:,c] / A_inv[c,c]
+    Returns shape (d_in,).
+    """
+    GW        = G.float() @ W.float()             # (d_out, d_in)
+    WtGW_diag = (W.float() * GW).sum(dim=0)       # (d_in,)
+    denom     = A_inv.diag().clamp(min=1e-12)      # (d_in,)
+    return 0.5 * WtGW_diag / denom
+
+
+def _obs_reconstruct_rows(
+    W      : torch.Tensor,   # (d_out, d_in)  modified IN PLACE
+    G_inv  : torch.Tensor,   # (d_out, d_out)
+    rows   : torch.Tensor,   # LongTensor of row indices to prune (ascending saliency order)
+) -> None:
+    """
+    Greedy K-FAC OBS weight reconstruction for row pruning.
+    For each pruned row r:
+        W[i, :] -= (G_inv[i, r] / G_inv[r, r]) * W[r, :]   for all i
+        W[r, :] = 0
+    Applied sequentially (greedy): each update lowers damage for subsequent prunings.
+
+    NOTE: W[r,:] is cloned BEFORE the in-place subtraction so that the
+    update for row i=r does not use the already-modified value.
+    """
+    for r in rows:
+        r     = r.item()
+        g_rr  = G_inv[r, r].clamp(min=1e-12)
+        w_r   = W[r, :].clone()              # snapshot before in-place update
+        coeff = G_inv[:, r] / g_rr           # (d_out,)
+        W    -= coeff.unsqueeze(1) * w_r.unsqueeze(0)
+        W[r, :] = 0.0
+
+
+def _obs_reconstruct_cols(
+    W      : torch.Tensor,   # (d_out, d_in)  modified IN PLACE
+    A_inv  : torch.Tensor,   # (d_in,  d_in)
+    cols   : torch.Tensor,   # LongTensor of col indices to prune (ascending saliency order)
+) -> None:
+    """
+    Greedy K-FAC OBS weight reconstruction for column pruning.
+    For each pruned col c:
+        W[:, j] -= W[:, c] * (A_inv[c, j] / A_inv[c, c])   for all j
+        W[:, c] = 0
+
+    NOTE: W[:,c] is cloned BEFORE the in-place subtraction so that the
+    update for column j=c does not use the already-modified value.
+    """
+    for c in cols:
+        c     = c.item()
+        a_cc  = A_inv[c, c].clamp(min=1e-12)
+        w_c   = W[:, c].clone()              # snapshot before in-place update
+        coeff = A_inv[c, :] / a_cc           # (d_in,)
+        W    -= w_c.unsqueeze(1) * coeff.unsqueeze(0)
+        W[:, c] = 0.0
 
 
 # ======================================================================== #
@@ -122,27 +233,32 @@ def _build_timestep_weights(
 class KFACOBSDiffusionPruner(BasePruner):
     """
     KFAC-OBS Structural Pruner for Discrete Diffusion LMs.
+
+    Uses exact Kronecker-factored OBS saliency scores and performs weight
+    reconstruction after each pruned row/column to compensate remaining weights.
     """
 
     def __init__(self, model: nn.Module, config: PruningConfig):
         super().__init__(model, config)
-        self._collector        : Optional[DiffusionKFACCollector] = None
-        self._kfac_store       : Dict[str, Dict[int, Dict[str, Optional[torch.Tensor]]]] = {}
-        self.score_store       : PruningScoreStore                        = PruningScoreStore()
-        self._timestep_list    : List[int]                                = []
-        self.viz_layers        : Optional[List[str]]                      = None
-        self.score_dir         : Optional[str]                            = None
-        self.mask_token_id     : Optional[int]                            = None
-        self.total_timesteps   : int                                      = 1000
-        self.num_timesteps     : int                                      = 32
-        self.timestep_strategy : str                                      = "uniform"
-        self.mask_schedule     : str                                      = "linear"
-        self.damp              : float                                    = 1e-3
-        self.seed              : int                                      = 42
-        self.skip_viz          : bool                                     = False
-        self.agg_method        : str                                      = "log_decay"
-        self.alpha_min         : float                                    = 0.0
-        self.alpha_max         : float                                    = 1.0
+        self._collector         : Optional[DiffusionKFACCollector]                        = None
+        self._kfac_store        : Dict[str, Dict[int, Dict[str, Optional[torch.Tensor]]]] = {}
+        self._full_matrix_store : Dict[str, Dict[str, Optional[torch.Tensor]]]            = {}
+        self._inv_cache         : Dict[str, Dict[str, torch.Tensor]]                      = {}
+        self.score_store        : PruningScoreStore                                        = PruningScoreStore()
+        self._timestep_list     : List[int]                                                = []
+        self.viz_layers         : Optional[List[str]]                                     = None
+        self.score_dir          : Optional[str]                                            = None
+        self.mask_token_id      : Optional[int]                                            = None
+        self.total_timesteps    : int                                                      = 1000
+        self.num_timesteps      : int                                                      = 32
+        self.timestep_strategy  : str                                                      = "uniform"
+        self.mask_schedule      : str                                                      = "linear"
+        self.damp               : float                                                    = 1e-3
+        self.seed               : int                                                      = 42
+        self.skip_viz           : bool                                                     = False
+        self.agg_method         : str                                                      = "log_decay"
+        self.alpha_min          : float                                                    = 0.0
+        self.alpha_max          : float                                                    = 1.0
 
     def _get_arg(self, key: str, default: Any = None) -> Any:
         method_kwargs = getattr(self.config, "method_kwargs", None)
@@ -167,18 +283,35 @@ class KFACOBSDiffusionPruner(BasePruner):
             return self.config[key]
         return default
 
+    # ── Layer-type helpers ─────────────────────────────────────────────── #
     def _is_up_proj(self, name: str) -> bool:
-        keywords = tuple(self._get_arg("up_proj_keywords", UP_PROJ_KEYWORDS))
-        return _is_up_proj_layer(name, keywords)
+        return _is_up_proj_layer(name, tuple(self._get_arg("up_proj_keywords", UP_PROJ_KEYWORDS)))
 
     def _is_down_proj(self, name: str) -> bool:
-        keywords = tuple(self._get_arg("down_proj_keywords", DOWN_PROJ_KEYWORDS))
-        return _is_down_proj_layer(name, keywords)
+        return _is_down_proj_layer(name, tuple(self._get_arg("down_proj_keywords", DOWN_PROJ_KEYWORDS)))
+
+    def _is_q_proj(self, name: str) -> bool:
+        return _is_q_proj_layer(name, tuple(self._get_arg("attn_q_keywords", ATTN_Q_KEYWORDS)))
+
+    def _is_k_proj(self, name: str) -> bool:
+        return _is_k_proj_layer(name, tuple(self._get_arg("attn_k_keywords", ATTN_K_KEYWORDS)))
+
+    def _is_v_proj(self, name: str) -> bool:
+        return _is_v_proj_layer(name, tuple(self._get_arg("attn_v_keywords", ATTN_V_KEYWORDS)))
+
+    def _is_attn_out(self, name: str) -> bool:
+        return _is_attn_out_layer(name, tuple(self._get_arg("attn_out_keywords", ATTN_OUT_KEYWORDS)))
 
     def _get_block_prefix_for_layer(self, name: str) -> str:
-        up_kw = tuple(self._get_arg("up_proj_keywords", UP_PROJ_KEYWORDS))
-        down_kw = tuple(self._get_arg("down_proj_keywords", DOWN_PROJ_KEYWORDS))
-        return _get_block_prefix(name, up_kw + down_kw)
+        all_kw = (
+            tuple(self._get_arg("up_proj_keywords",   UP_PROJ_KEYWORDS))
+            + tuple(self._get_arg("down_proj_keywords", DOWN_PROJ_KEYWORDS))
+            + tuple(self._get_arg("attn_q_keywords",   ATTN_Q_KEYWORDS))
+            + tuple(self._get_arg("attn_k_keywords",   ATTN_K_KEYWORDS))
+            + tuple(self._get_arg("attn_v_keywords",   ATTN_V_KEYWORDS))
+            + tuple(self._get_arg("attn_out_keywords", ATTN_OUT_KEYWORDS))
+        )
+        return _get_block_prefix(name, all_kw)
 
     def _layer_sparsity(self, layer_name: str) -> float:
         sparsity_cfg = getattr(self.config, "sparsity", None)
@@ -192,25 +325,27 @@ class KFACOBSDiffusionPruner(BasePruner):
             target_sp = getattr(sparsity_cfg, "target_sparsity", None)
             if target_sp is not None:
                 return float(target_sp)
-        target = self._get_arg("sparsity", self._get_arg("target_sparsity", 0.3))
-        return float(target)
+        return float(self._get_arg("sparsity", self._get_arg("target_sparsity", 0.3)))
 
+    # ------------------------------------------------------------------ #
+    #  Step 1 – Prepare                                                    #
+    # ------------------------------------------------------------------ #
     def prepare(self) -> None:
         self.model.eval()
         for p in self.model.parameters():
             p.requires_grad_(True)
 
-        prunable = self._get_prunable_layers()
+        prunable    = self._get_prunable_layers()
         layer_names = [n for n, _ in prunable]
 
-        logger.info(
-            f"  [KFAC-OBS] Target layers for K-FAC collection ({len(layer_names)}):"
-        )
+        logger.info(f"  [KFAC-OBS] Target layers for K-FAC collection ({len(layer_names)}):")
         for n in layer_names:
             logger.info(f"    - {n}")
 
+        # full_matrix=True: accumulate full A and G covariance matrices
         self._collector = DiffusionKFACCollector(
-            self.model, layer_names, self.device
+            self.model, layer_names, self.device,
+            full_matrix=True,
         )
 
         self.total_timesteps   = int(self._get_arg("total_timesteps",   self._get_arg("total_steps", 1000)))
@@ -219,7 +354,7 @@ class KFACOBSDiffusionPruner(BasePruner):
         self.mask_schedule     = str(self._get_arg("mask_schedule",     "linear"))
         self.damp              = float(self._get_arg("damp",            1e-3))
         self.seed              = int(self._get_arg("seed",              getattr(self.config, "seed", 42)))
-        self.skip_viz          = bool(self._get_arg("skip_viz",          False))
+        self.skip_viz          = bool(self._get_arg("skip_viz",         False))
         self.agg_method        = str(self._get_arg("agg_method",        self._get_arg("score_agg_method", self._get_arg("agg_strategy", "log_decay"))))
         self.alpha_min         = float(self._get_arg("alpha_min",       0.0))
         self.alpha_max         = float(self._get_arg("alpha_max",       1.0))
@@ -238,11 +373,7 @@ class KFACOBSDiffusionPruner(BasePruner):
         logger.info(
             f"  [KFAC-OBS] Prepared: {len(layer_names)} layers, "
             f"{len(self._timestep_list)} timesteps ({self.timestep_strategy}), "
-            f"damp={self.damp}"
-        )
-        logger.info(
-            f"  [KFAC-OBS] Score aggregation method: {self.agg_method} "
-            + (f"(alpha_min={self.alpha_min}, alpha_max={self.alpha_max})" if self.agg_method in ("log_decay", "log_weighted", "weighted", "log") else "")
+            f"damp={self.damp}  [full_matrix=True → exact OBS weight reconstruction]"
         )
 
         score_dir = self._get_arg("score_dir")
@@ -252,12 +383,15 @@ class KFACOBSDiffusionPruner(BasePruner):
                 score_dir = os.path.join(out_dir, "scores")
 
         if score_dir and not self.skip_viz:
-            self.score_dir = os.path.abspath(score_dir)
+            self.score_dir  = os.path.abspath(score_dir)
             self.viz_layers = self._get_arg("viz_layers", None)
         else:
-            self.score_dir = None
+            self.score_dir  = None
             self.viz_layers = None
 
+    # ------------------------------------------------------------------ #
+    #  Step 2 – Collect                                                    #
+    # ------------------------------------------------------------------ #
     def collect(self, calibration_loader) -> None:
         logger.info("  [KFAC-OBS] Collecting K-FAC statistics across timesteps ...")
         assert self._collector is not None, "Call prepare() before collect()."
@@ -282,17 +416,13 @@ class KFACOBSDiffusionPruner(BasePruner):
                     input_ids = batch
                     t_batch   = None
 
-                input_ids = input_ids.to(self.device)
+                input_ids  = input_ids.to(self.device)
                 batch_size = input_ids.shape[0]
 
-                if t_batch is not None:
-                    t_iter = [t_batch[i].item() for i in range(batch_size)]
-                else:
-                    t_iter = self._timestep_list
+                t_iter = [t_batch[i].item() for i in range(batch_size)] if t_batch is not None else self._timestep_list
 
                 for t_val in t_iter:
                     t_val = int(t_val)
-
                     noisy_ids, mask = mask_tokens(
                         input_ids       = input_ids,
                         mask_token_id   = self.mask_token_id,
@@ -301,9 +431,7 @@ class KFACOBSDiffusionPruner(BasePruner):
                         mask_schedule   = self.mask_schedule,
                         seed            = self.seed,
                     )
-
                     self._collector.set_timestep(t_val)
-
                     try:
                         loss = _llada_loss(
                             model        = self.model,
@@ -312,17 +440,12 @@ class KFACOBSDiffusionPruner(BasePruner):
                             mask         = mask,
                             device       = self.device,
                         )
-
                         loss.backward()
-
                         self._collector.snapshot(t_val)
                         self.model.zero_grad(set_to_none=True)
                         del loss, noisy_ids, mask
-
                     except Exception as exc:
-                        logger.warning(
-                            f"  [KFAC-OBS] Error at t={t_val}: {exc}. Skipping."
-                        )
+                        logger.warning(f"  [KFAC-OBS] Error at t={t_val}: {exc}. Skipping.")
                         self.model.zero_grad(set_to_none=True)
                         continue
 
@@ -331,242 +454,358 @@ class KFACOBSDiffusionPruner(BasePruner):
                 if torch.cuda.is_available() and total_batches % 4 == 0:
                     torch.cuda.empty_cache()
 
-        self._kfac_store = self._collector.get_all()
+        self._kfac_store        = self._collector.get_all()
+        self._full_matrix_store = self._collector.get_full_matrices()
+
         n_layer_ts = sum(len(ts) for ts in self._kfac_store.values())
+        logger.info(f"  [KFAC-OBS] Collection complete. (layer × timestep) diagonal entries: {n_layer_ts}")
+
+        total_bytes = sum(
+            t.element_size() * t.nelement()
+            for mats in self._full_matrix_store.values()
+            for t in mats.values()
+            if t is not None
+        )
         logger.info(
-            f"  [KFAC-OBS] Collection complete. "
-            f"(layer × timestep) entries: {n_layer_ts}"
+            f"  [KFAC-OBS] Full-matrix store in-memory size: {total_bytes / (1024**2):.1f} MB  "
+            f"(NOT saved to disk — inverses will be computed and saved instead)"
         )
 
-        total_bytes = 0
-        for ts_dict in self._kfac_store.values():
-            for mode_dict in ts_dict.values():
-                for t in mode_dict.values():
-                    if t is not None:
-                        total_bytes += t.element_size() * t.nelement()
-        logger.info(f"  [KFAC-OBS] _kfac_store memory footprint: {total_bytes / (1024**2):.2f} MB")
-
-        save_path = "kfac_obs_store_activations_gradients_backup_2048_ctxlength_32timesteps.pt"
-        torch.save(self._kfac_store, save_path)
-        logger.info(f"  [KFAC-OBS] Saved _kfac_store to {save_path}")
-
+    # ------------------------------------------------------------------ #
+    #  Step 3 – Compute scores                                            #
+    # ------------------------------------------------------------------ #
     def compute_scores(self) -> Dict[str, torch.Tensor]:
-        logger.info("  [KFAC-OBS] Computing OBS scores ...")
-        sparsity_type = self._get_arg(
-            "sparsity_type",
-            getattr(getattr(self.config, "sparsity", None), "sparsity_type", SparsityType.STRUCTURED)
-        )
-        if isinstance(sparsity_type, str):
-            is_structured = sparsity_type.lower() == "structured"
-        else:
-            is_structured = sparsity_type == SparsityType.STRUCTURED
+        """
+        Compute exact K-FAC OBS saliency scores and cache G_inv / A_inv
+        per layer for reuse in apply_pruning weight reconstruction.
+
+        Row-pruned layers (up_proj, q/k/v):
+            score_r = 0.5 * W[r,:] @ A @ W[r,:].T / G_inv[r,r]
+
+        Column-pruned layers (down_proj, attn_out):
+            score_c = 0.5 * W[:,c].T @ G @ W[:,c] / A_inv[c,c]
+
+        Memory note
+        -----------
+        A and G are loaded one layer at a time, inverted, then immediately freed
+        from _full_matrix_store so that peak memory is bounded to ~2 layers
+        rather than the entire store.
+        """
+        logger.info("  [KFAC-OBS] Computing exact OBS scores and inverses ...")
+        self._inv_cache = {}
 
         prunable_layers = self._get_prunable_layers()
-        for name, module in tqdm(prunable_layers, desc="[KFAC-OBS] Computing OBS scores", unit="layer", dynamic_ncols=True):
-            W        = module.weight.data.float()
-            ts_store = self._kfac_store.get(name, {})
+        scores: Dict[str, torch.Tensor] = {}
 
-            if not ts_store:
-                logger.warning(
-                    f"  [KFAC-OBS] No K-FAC data for '{name}'. Skipping."
-                )
+        for name, module in tqdm(prunable_layers, desc="[KFAC-OBS] OBS scores", unit="layer", dynamic_ncols=True):
+            W    = module.weight.data.float()   # (d_out, d_in)
+            mats = self._full_matrix_store.get(name, {})
+            A    = mats.get("A")                # (d_in,  d_in) or None
+            G    = mats.get("G")                # (d_out, d_out) or None
+
+            if A is None or G is None:
+                logger.warning(f"  [KFAC-OBS] No full matrices for '{name}'. Falling back to diagonal OBD score.")
+                ts_store = self._kfac_store.get(name, {})
+                for t in self._timestep_list:
+                    stats = ts_store.get(t)
+                    if stats and stats.get("diag_G") is not None:
+                        fn = _kfac_obd_col_scores if (self._is_down_proj(name) or self._is_attn_out(name)) else _kfac_obd_row_scores
+                        scores[name] = fn(W, stats)
+                        break
                 continue
 
-            n_scored = 0
-            for t in self._timestep_list:
-                stats = ts_store.get(t)
+            dev = W.device
+            A   = A.float().to(dev)
+            G   = G.float().to(dev)
 
-                if not stats or stats.get("diag_G") is None:
-                    continue
+            if self._is_down_proj(name) or self._is_attn_out(name):
+                # Column pruning path: need A_inv for saliency and reconstruction
+                A_inv                 = _safe_inv(A, self.damp)
+                scores[name]          = _obs_col_saliencies(W, G, A_inv).cpu()
+                self._inv_cache[name] = {"A_inv": A_inv.cpu()}
+                del A_inv
+            else:
+                # Row pruning path: need G_inv for saliency and reconstruction
+                G_inv                 = _safe_inv(G, self.damp)
+                scores[name]          = _obs_row_saliencies(W, A, G_inv).cpu()
+                self._inv_cache[name] = {"G_inv": G_inv.cpu()}
+                del G_inv
 
-                if is_structured:
-                    if self._is_down_proj(name):
-                        score = _kfac_obd_col_scores(W, stats)
-                    else:
-                        score = _kfac_obd_row_scores(W, stats)
-                else:
-                    score = _kfac_obd_2d_scores(W, stats)
+            # Free the raw A/G tensors for this layer immediately — they are no
+            # longer needed now that the inverse is cached.
+            self._full_matrix_store[name] = {"A": None, "G": None}
+            del A, G
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
-                self.score_store.add(name, t, score)
-                n_scored += 1
+            logger.debug(f"    {name}: score range [{scores[name].min():.3e}, {scores[name].max():.3e}]")
 
-            logger.debug(
-                f"    {name}: scored at {n_scored}/{len(self._timestep_list)} timesteps."
-            )
-
-        if self.agg_method in ("sum", "mean", "log_decay", "log_weighted", "weighted", "log"):
-            self.score_store.aggregate(
-                method          = self.agg_method,
-                total_timesteps = self.total_timesteps,
-                alpha_min       = self.alpha_min,
-                alpha_max       = self.alpha_max,
-            )
-        else:
-            w_dict = _build_timestep_weights(
-                tag       = self.agg_method,
-                timesteps = self._timestep_list,
-                T_total   = self.total_timesteps,
-                alpha_min = self.alpha_min,
-                alpha_max = self.alpha_max,
-            )
-            self.score_store.aggregate(
-                custom_weights  = w_dict,
-                total_timesteps = self.total_timesteps,
-            )
-
-        logger.info(self.score_store.summary())
+        logger.info(f"  [KFAC-OBS] Scores computed for {len(scores)}/{len(prunable_layers)} layers.")
 
         if self.score_dir is not None and not self.skip_viz:
             os.makedirs(self.score_dir, exist_ok=True)
-            store_path = os.path.join(self.score_dir, "pruning_scores.pkl")
-            self.score_store.save(store_path)
-            logger.info(f"  [KFAC-OBS] Score store saved: {store_path}")
-            viz_dir = os.path.join(self.score_dir, "visualizations")
-            save_all(
-                self.score_store,
-                output_dir         = viz_dir,
-                layers_for_heatmap = self.viz_layers,
-            )
+            # Save saliency scores
+            torch.save(scores, os.path.join(self.score_dir, "obs_scores.pt"))
+            logger.info(f"  [KFAC-OBS] Scores saved to {self.score_dir}/obs_scores.pt")
+            # Save inverses — required to re-run apply_pruning without re-collecting
+            inv_save_path = os.path.join(self.score_dir, "obs_inv_cache.pt")
+            torch.save(self._inv_cache, inv_save_path)
+            logger.info(f"  [KFAC-OBS] Inverse cache saved to {inv_save_path}")
 
-        return self.score_store.all_aggregated()
+        return scores
 
+    # ------------------------------------------------------------------ #
+    #  Step 4 – Apply pruning with OBS weight reconstruction              #
+    # ------------------------------------------------------------------ #
     def apply_pruning(
         self,
-        scores        : Dict[str, torch.Tensor],
-        strategy      = None,
-        coupling_mode : str = "geometric",
+        scores  : Dict[str, torch.Tensor],
+        strategy = None,
     ) -> None:
-        sparsity_type = self._get_arg(
-            "sparsity_type",
-            getattr(getattr(self.config, "sparsity", None), "sparsity_type", SparsityType.STRUCTURED)
-        )
-        if isinstance(sparsity_type, str):
-            is_structured = sparsity_type.lower() == "structured"
-        else:
-            is_structured = sparsity_type == SparsityType.STRUCTURED
+        """
+        Apply structured pruning with exact K-FAC OBS weight reconstruction.
 
-        if is_structured:
-            prunable_layers = self._get_prunable_layers()
-            blocks = defaultdict(list)
-            for name, module in prunable_layers:
-                prefix = self._get_block_prefix_for_layer(name)
-                blocks[prefix].append((name, module))
+        Units are pruned in ascending saliency order (greedy OBS).  After each
+        pruned row/column, surviving weights are updated to absorb the damage.
 
-            processed_layers = set()
+        Coupling logic (MLP geometric/harmonic/sum, head/channel attention)
+        determines which units share a mask; OBS reconstruction is then applied
+        independently within each projection matrix.
+        """
+        prunable_layers = self._get_prunable_layers()
 
-            for prefix, block_layers in blocks.items():
-                up_layers = [(n, m) for n, m in block_layers if self._is_up_proj(n)]
-                down_layers = [(n, m) for n, m in block_layers if self._is_down_proj(n)]
+        blocks = defaultdict(list)
+        for name, module in prunable_layers:
+            prefix = self._get_block_prefix_for_layer(name)
+            blocks[prefix].append((name, module))
 
-                if up_layers and down_layers:
-                    all_up_scores = [scores.get(n) for n, _ in up_layers if scores.get(n) is not None]
-                    all_down_scores = [scores.get(n) for n, _ in down_layers if scores.get(n) is not None]
+        processed_layers: set        = set()
+        coupling_mode      = self._get_arg("coupling_mode", "geometric")
+        attn_coupling_mode = self._get_arg("attn_coupling_mode", "head")
 
-                    if all_up_scores and all_down_scores:
-                        u_scores_1d = [s.mean(dim=1) if s.dim() == 2 else s for s in all_up_scores]
-                        d_scores_1d = [s.mean(dim=0) if s.dim() == 2 else s for s in all_down_scores]
+        # ─── helper: build mask_1d from coupled scores ─────────────────── #
+        def _couple_and_mask(u_scores_1d, d_scores_1d, d_ff, layer_sp):
+            if coupling_mode == "sum":
+                coupled = torch.stack(u_scores_1d).sum(0) + torch.stack(d_scores_1d).sum(0)
+            elif coupling_mode == "geometric":
+                avg_u = torch.stack(u_scores_1d).mean(0)
+                avg_d = torch.stack(d_scores_1d).mean(0)
+                coupled = torch.sqrt(torch.clamp(avg_u * avg_d, min=1e-12))
+            elif coupling_mode == "harmonic":
+                avg_u = torch.stack(u_scores_1d).mean(0)
+                avg_d = torch.stack(d_scores_1d).mean(0)
+                coupled = (2.0 * avg_u * avg_d) / (avg_u + avg_d + 1e-12)
+            else:
+                avg_u = torch.stack(u_scores_1d).mean(0)
+                avg_d = torch.stack(d_scores_1d).mean(0)
+                coupled = 0.5 * (avg_u + avg_d)
 
-                        avg_up_score = torch.stack(u_scores_1d).mean(dim=0)
-                        avg_down_score = torch.stack(d_scores_1d).mean(dim=0)
+            n_prune   = max(1, int(math.ceil(d_ff * layer_sp)))
+            sorted_   = torch.argsort(coupled)   # ascending = lowest damage first
+            prune_idx = sorted_[:n_prune]
+            mask_1d   = torch.zeros(d_ff, dtype=torch.bool, device=coupled.device)
+            mask_1d[sorted_[n_prune:]] = True
+            return mask_1d, prune_idx
 
-                        if avg_up_score.shape == avg_down_score.shape:
-                            if coupling_mode == "geometric":
-                                coupled_score = torch.sqrt(torch.clamp(avg_up_score * avg_down_score, min=1e-12))
-                            elif coupling_mode == "harmonic":
-                                coupled_score = (2.0 * avg_up_score * avg_down_score) / (avg_up_score + avg_down_score + 1e-12)
-                            else:
-                                coupled_score = 0.5 * (avg_up_score + avg_down_score)
+        # ─── helper: OBS update + apply_mask for a weight matrix ─────── #
+        do_reconstruct = bool(self._get_arg("reconstruct", True))
 
-                            d_ff           = coupled_score.numel()
-                            layer_sparsity = self._layer_sparsity(up_layers[0][0])
-                            k              = max(1, int(math.ceil(d_ff * layer_sparsity)))
-                            keep_count     = max(1, d_ff - k)
-                            top_idx        = torch.topk(coupled_score, k=keep_count, largest=True).indices
-                            mask_1d        = torch.zeros(d_ff, dtype=torch.bool, device=coupled_score.device)
-                            mask_1d[top_idx] = True
+        def _obs_and_mask(name, module, mask_1d, prune_idx, is_col):
+            W  = module.weight.data.float()
+            cache = self._inv_cache.get(name, {})
+            if is_col:
+                A_inv = cache.get("A_inv")
+                if do_reconstruct and A_inv is not None:
+                    _obs_reconstruct_cols(W, A_inv.to(W.device), prune_idx.to(W.device))
+                    module.weight.data.copy_(W.to(module.weight.dtype))
+                mask_2d = mask_1d.unsqueeze(0).expand_as(module.weight)
+            else:
+                G_inv = cache.get("G_inv")
+                if do_reconstruct and G_inv is not None:
+                    _obs_reconstruct_rows(W, G_inv.to(W.device), prune_idx.to(W.device))
+                    module.weight.data.copy_(W.to(module.weight.dtype))
+                mask_2d = mask_1d.unsqueeze(1).expand_as(module.weight)
+            self._apply_mask(module, mask_2d)
+            return mask_2d
 
-                            for u_name, u_module in up_layers:
-                                W_u = u_module.weight
-                                mask_up = mask_1d.unsqueeze(1).expand_as(W_u)
-                                self._apply_mask(u_module, mask_up)
-                                if u_module.bias is not None:
-                                    with torch.no_grad():
-                                        u_module.bias.data *= mask_1d.to(
-                                            device=u_module.bias.device,
-                                            dtype=u_module.bias.dtype
-                                        )
-                                actual_sp = (~mask_up).float().mean().item()
-                                logger.info(
-                                    f"  [KFAC-OBS] {u_name} (Coupled Row): "
-                                    f"pruned to {actual_sp:.1%} sparsity"
-                                )
-                                processed_layers.add(u_name)
+        for prefix, block_layers in blocks.items():
 
-                            for d_name, d_module in down_layers:
-                                W_d = d_module.weight
-                                mask_down = mask_1d.unsqueeze(0).expand_as(W_d)
-                                self._apply_mask(d_module, mask_down)
-                                actual_sp = (~mask_down).float().mean().item()
-                                logger.info(
-                                    f"  [KFAC-OBS] {d_name} (Coupled Col): "
-                                    f"pruned to {actual_sp:.1%} sparsity"
-                                )
-                                processed_layers.add(d_name)
+            # ── 1. MLP Channels Coupling ───────────────────────────────── #
+            up_layers   = [(n, m) for n, m in block_layers if self._is_up_proj(n)]
+            down_layers = [(n, m) for n, m in block_layers if self._is_down_proj(n)]
 
-            for name, module in prunable_layers:
-                if name in processed_layers:
-                    continue
-                agg = scores.get(name)
-                if agg is None:
-                    continue
-                W_shape = module.weight.shape
-                score_2d = agg if (agg.dim() == 2 and agg.shape == W_shape) else agg.unsqueeze(1).expand(W_shape)
-                if strategy is not None:
-                    mask = strategy.compute_mask(score_2d, name)
-                else:
-                    d_num = score_2d.numel()
-                    layer_sp = self._layer_sparsity(name)
-                    k = max(1, int(math.ceil(d_num * layer_sp)))
-                    top_idx = torch.topk(score_2d.flatten(), k=max(1, d_num - k), largest=True).indices
-                    mask = torch.zeros_like(score_2d, dtype=torch.bool)
-                    mask.flatten()[top_idx] = True
-                self._apply_mask(module, mask)
-                actual_sp = (~mask).float().mean().item()
-                logger.info(
-                    f"  [KFAC-OBS] {name}: pruned to {actual_sp:.1%} sparsity"
-                )
-            return
+            if up_layers and down_layers:
+                all_up_s   = [scores.get(n) for n, _ in up_layers   if scores.get(n) is not None]
+                all_down_s = [scores.get(n) for n, _ in down_layers if scores.get(n) is not None]
 
-        for name, module in self._get_prunable_layers():
+                if all_up_s and all_down_s:
+                    u_1d   = [s.mean(1) if s.dim() == 2 else s for s in all_up_s]
+                    d_1d   = [s.mean(0) if s.dim() == 2 else s for s in all_down_s]
+                    d_ff   = u_1d[0].numel()
+                    sp     = self._layer_sparsity(up_layers[0][0])
+                    mask_1d, prune_idx = _couple_and_mask(u_1d, d_1d, d_ff, sp)
+
+                    for u_name, u_module in up_layers:
+                        mask_up = _obs_and_mask(u_name, u_module, mask_1d, prune_idx, is_col=False)
+                        if u_module.bias is not None:
+                            with torch.no_grad():
+                                u_module.bias.data *= mask_1d.to(device=u_module.bias.device, dtype=u_module.bias.dtype)
+                        logger.info(f"  [KFAC-OBS] {u_name} (OBS Row): pruned to {(~mask_up).float().mean():.1%} sparsity")
+                        processed_layers.add(u_name)
+
+                    for d_name, d_module in down_layers:
+                        mask_dn = _obs_and_mask(d_name, d_module, mask_1d, prune_idx, is_col=True)
+                        logger.info(f"  [KFAC-OBS] {d_name} (OBS Col): pruned to {(~mask_dn).float().mean():.1%} sparsity")
+                        processed_layers.add(d_name)
+
+            # ── 2. Attention Coupling ──────────────────────────────────── #
+            if attn_coupling_mode in ("head", "channel"):
+                q_layers = [(n, m) for n, m in block_layers if self._is_q_proj(n)]
+                k_layers = [(n, m) for n, m in block_layers if self._is_k_proj(n)]
+                v_layers = [(n, m) for n, m in block_layers if self._is_v_proj(n)]
+                o_layers = [(n, m) for n, m in block_layers if self._is_attn_out(n)]
+
+                if q_layers and o_layers:
+                    q_name, q_module = q_layers[0]
+                    o_name, o_module = o_layers[0]
+                    q_score = scores.get(q_name)
+                    o_score = scores.get(o_name)
+
+                    if q_score is not None and o_score is not None:
+                        q1d = q_score.mean(1) if q_score.dim() == 2 else q_score
+                        o1d = o_score.mean(0) if o_score.dim() == 2 else o_score
+                        d_model = q1d.numel()
+
+                        k1d = None
+                        if k_layers and scores.get(k_layers[0][0]) is not None:
+                            ks = scores.get(k_layers[0][0])
+                            k1d = ks.mean(1) if ks.dim() == 2 else ks
+
+                        v1d = None
+                        if v_layers and scores.get(v_layers[0][0]) is not None:
+                            vs = scores.get(v_layers[0][0])
+                            v1d = vs.mean(1) if vs.dim() == 2 else vs
+
+                        if attn_coupling_mode == "head":
+                            cfg        = getattr(self.model, "config", None)
+                            n_heads    = getattr(cfg, "n_heads", getattr(cfg, "num_attention_heads", getattr(cfg, "n_head", 32)))
+                            n_kv_heads = getattr(cfg, "n_kv_heads", getattr(cfg, "num_key_value_heads", n_heads)) or n_heads
+                            head_dim   = d_model // n_heads
+                            g          = max(1, n_heads // n_kv_heads)
+
+                            head_dmg = torch.zeros(n_heads, device=q_score.device, dtype=q_score.dtype)
+                            for h in range(n_heads):
+                                cs, ce   = h * head_dim, (h + 1) * head_dim
+                                hkv      = h // g
+                                ks_      = hkv * head_dim
+                                ke_      = (hkv + 1) * head_dim
+                                head_dmg[h] = (q1d[cs:ce].sum() + o1d[cs:ce].sum()
+                                               + (k1d[ks_:ke_].sum() / g if k1d is not None else 0.0)
+                                               + (v1d[ks_:ke_].sum() / g if v1d is not None else 0.0))
+
+                            sp            = self._layer_sparsity(q_name)
+                            n_prune_h     = max(1, int(math.ceil(n_heads * sp)))
+                            sorted_h      = torch.argsort(head_dmg)   # ascending
+                            prune_h       = sorted_h[:n_prune_h]
+
+                            hkm = torch.zeros(n_heads, dtype=torch.bool, device=q_score.device)
+                            hkm[sorted_h[n_prune_h:]] = True
+                            q_o_mask = hkm.repeat_interleave(head_dim)
+
+                            kv_hkm = torch.zeros(n_kv_heads, dtype=torch.bool, device=q_score.device)
+                            for hkv in range(n_kv_heads):
+                                kv_hkm[hkv] = hkm[hkv * g : (hkv + 1) * g].any()
+                            kv_mask = kv_hkm.repeat_interleave(head_dim)
+
+                            prune_ch_q  = (~q_o_mask).nonzero(as_tuple=False).squeeze(1)
+                            prune_ch_kv = (~kv_mask).nonzero(as_tuple=False).squeeze(1)
+
+                            for q_n, q_m in q_layers:
+                                m = _obs_and_mask(q_n, q_m, q_o_mask, prune_ch_q, is_col=False)
+                                processed_layers.add(q_n)
+                                logger.info(f"  [KFAC-OBS] {q_n} (OBS Head Row): {(~m).float().mean():.1%}")
+                            for k_n, k_m in k_layers:
+                                m = _obs_and_mask(k_n, k_m, kv_mask, prune_ch_kv, is_col=False)
+                                processed_layers.add(k_n)
+                                logger.info(f"  [KFAC-OBS] {k_n} (OBS Head Row): {(~m).float().mean():.1%}")
+                            for v_n, v_m in v_layers:
+                                m = _obs_and_mask(v_n, v_m, kv_mask, prune_ch_kv, is_col=False)
+                                processed_layers.add(v_n)
+                                logger.info(f"  [KFAC-OBS] {v_n} (OBS Head Row): {(~m).float().mean():.1%}")
+                            for o_n, o_m in o_layers:
+                                m = _obs_and_mask(o_n, o_m, q_o_mask, prune_ch_q, is_col=True)
+                                processed_layers.add(o_n)
+                                logger.info(f"  [KFAC-OBS] {o_n} (OBS Head Col): {(~m).float().mean():.1%}")
+
+                        elif attn_coupling_mode == "channel":
+                            ch_dmg = q1d + o1d
+                            if k1d is not None and k1d.shape == q1d.shape:
+                                ch_dmg += k1d
+                            if v1d is not None and v1d.shape == q1d.shape:
+                                ch_dmg += v1d
+
+                            sp        = self._layer_sparsity(q_name)
+                            n_prune_c = max(1, int(math.ceil(d_model * sp)))
+                            sorted_c  = torch.argsort(ch_dmg)
+                            prune_c   = sorted_c[:n_prune_c]
+                            mask_1d_c = torch.zeros(d_model, dtype=torch.bool, device=q_score.device)
+                            mask_1d_c[sorted_c[n_prune_c:]] = True
+
+                            for q_n, q_m in q_layers:
+                                m = _obs_and_mask(q_n, q_m, mask_1d_c, prune_c, is_col=False)
+                                processed_layers.add(q_n)
+                                logger.info(f"  [KFAC-OBS] {q_n} (OBS Ch Row): {(~m).float().mean():.1%}")
+                            for k_n, k_m in k_layers:
+                                sub_p = prune_c[prune_c < k_m.weight.shape[0]]
+                                sm    = mask_1d_c[:k_m.weight.shape[0]]
+                                m = _obs_and_mask(k_n, k_m, sm, sub_p, is_col=False)
+                                processed_layers.add(k_n)
+                                logger.info(f"  [KFAC-OBS] {k_n} (OBS Ch Row): {(~m).float().mean():.1%}")
+                            for v_n, v_m in v_layers:
+                                sub_p = prune_c[prune_c < v_m.weight.shape[0]]
+                                sm    = mask_1d_c[:v_m.weight.shape[0]]
+                                m = _obs_and_mask(v_n, v_m, sm, sub_p, is_col=False)
+                                processed_layers.add(v_n)
+                                logger.info(f"  [KFAC-OBS] {v_n} (OBS Ch Row): {(~m).float().mean():.1%}")
+                            for o_n, o_m in o_layers:
+                                m = _obs_and_mask(o_n, o_m, mask_1d_c, prune_c, is_col=True)
+                                processed_layers.add(o_n)
+                                logger.info(f"  [KFAC-OBS] {o_n} (OBS Ch Col): {(~m).float().mean():.1%}")
+
+        # ── Fallback for any unpaired / uncoupled layers ──────────────── #
+        for name, module in prunable_layers:
+            if name in processed_layers:
+                continue
             agg = scores.get(name)
             if agg is None:
                 continue
 
-            W_shape  = module.weight.shape
-            score_2d = agg if (agg.dim() == 2 and agg.shape == W_shape) else agg.unsqueeze(1).expand(W_shape)
+            is_col   = self._is_down_proj(name) or self._is_attn_out(name)
+            score_1d = (agg.mean(0) if agg.dim() == 2 else agg) if is_col else (agg.mean(1) if agg.dim() == 2 else agg)
+            sp       = self._layer_sparsity(name)
+            d        = score_1d.numel()
+            n_prune  = max(1, int(math.ceil(d * sp)))
+            sorted_  = torch.argsort(score_1d)
+            prune_idx = sorted_[:n_prune]
+            mask_1d  = torch.zeros(d, dtype=torch.bool, device=score_1d.device)
+            mask_1d[sorted_[n_prune:]] = True
 
-            if strategy is not None:
-                mask = strategy.compute_mask(score_2d, name)
-            else:
-                d_num = score_2d.numel()
-                layer_sp = self._layer_sparsity(name)
-                k = max(1, int(math.ceil(d_num * layer_sp)))
-                top_idx = torch.topk(score_2d.flatten(), k=max(1, d_num - k), largest=True).indices
-                mask = torch.zeros_like(score_2d, dtype=torch.bool)
-                mask.flatten()[top_idx] = True
+            mask_2d = _obs_and_mask(name, module, mask_1d, prune_idx, is_col=is_col)
+            logger.info(f"  [KFAC-OBS] {name} (OBS fallback): pruned to {(~mask_2d).float().mean():.1%} sparsity")
 
-            self._apply_mask(module, mask)
-
-            actual_sparsity = (~mask).float().mean().item()
-            logger.info(
-                f"  [KFAC-OBS] {name}: pruned to {actual_sparsity:.1%} sparsity"
-            )
-
+    # ------------------------------------------------------------------ #
+    #  Step 5 – Post-process                                              #
+    # ------------------------------------------------------------------ #
     def post_process(self) -> None:
         pass
 
+    # ------------------------------------------------------------------ #
+    #  Step 6 – Cleanup                                                   #
+    # ------------------------------------------------------------------ #
     def cleanup(self) -> None:
         self._kfac_store.clear()
+        self._full_matrix_store.clear()
+        self._inv_cache.clear()
         self.score_store = PruningScoreStore()
         self.state.clear()
         for p in self.model.parameters():

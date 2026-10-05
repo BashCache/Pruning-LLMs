@@ -1,10 +1,8 @@
 """
-sink_detector.py
-
 Extracts attention sink tokens in Diffusion Language Models (e.g. LLaDA).
 Measures incoming attention mass across all transformer layers and heads,
 and derives a continuous soft sink mask:
-    m_i = sigmoid(alpha * (mass_i - (mean(mass) + std_factor * std(mass))))
+m_i = sigmoid(alpha * (mass_i - (mean(mass) + std_factor * std(mass))))
 """
 
 import math
@@ -12,7 +10,6 @@ from contextlib import contextmanager
 from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
-
 
 def compute_sink_mask(
     mass: torch.Tensor,

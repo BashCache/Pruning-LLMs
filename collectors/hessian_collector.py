@@ -1,14 +1,10 @@
-# collectors/hessian_collector.py
-
 import logging
 from contextlib import contextmanager
 from typing import Dict, List
-
 import torch
 import torch.nn as nn
 
 logger = logging.getLogger(__name__)
-
 
 class HessianCollector:
     """
