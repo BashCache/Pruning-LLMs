@@ -61,9 +61,8 @@ if PROJECT_ROOT not in sys.path:
 from core.registry import registry
 from data.evaluation import Evaluator
 from export.serializer import Serializer
-from metrics.efficiency import EfficiencyMetrics
-from metrics.sparsity import SparsityMetrics
 from strategies import get_strategy
+from metrics.sparsity import SparsityMetrics
 from utils.logging_utils import setup_logging
 from utils.pruning_report import build_report, format_report
 
@@ -245,6 +244,11 @@ def _enforce_masks(layers, masks) -> int:
 # ======================================================================== #
 
 def run(args: argparse.Namespace) -> Dict[str, Any]:
+    # Imported here rather than at module level: compare_pruning_strategies
+    # calls logging.basicConfig() on import, which would otherwise take over
+    # the root logger before setup_logging() and ignore --log_level/--log_file.
+    from compare_pruning_strategies import _measure_layer_sparsity, _measure_sparsity
+
     set_seed(args.seed)
     schedule = compute_schedule(args)
     os.makedirs(args.output_dir, exist_ok=True)
@@ -350,13 +354,16 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             "target_sparsity"  : target,
             "prunable_sparsity": report["overall"]["sparsity"],
             "delta_sparsity"   : report["overall"]["delta_sparsity"],
+            "linear_sparsity"  : _measure_sparsity(model),
             "global_sparsity"  : SparsityMetrics.measure(model)["global"],
+            "layer_sparsity"   : _measure_layer_sparsity(model),
             "elapsed_seconds"  : round(time.time() - t_stage, 2),
             "pruning_by_type"  : report["by_type"],
         }
         logger.info(
             f"  [{k}] Done in {entry['elapsed_seconds']:.1f}s, "
-            f"global model sparsity {entry['global_sparsity']:.2%}"
+            f"linear sparsity (all Linear incl. LM head) {entry['linear_sparsity']:.2%}, "
+            f"global sparsity (all parameters) {entry['global_sparsity']:.2%}"
         )
         for line in format_report(report, f"[{k}] Pruning after stage {k} (target {target:.2%})"):
             logger.info(line)
@@ -379,8 +386,11 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
     logger.info("Final evaluation ...")
     pruned_results = evaluator.evaluate_all()
     history[-1]["eval"] = dict(pruned_results)
-    pruned_results["efficiency"] = EfficiencyMetrics.measure(model, device=args.device)
-    pruned_results["sparsity"]   = SparsityMetrics.measure(model)
+    pruned_results["sparsity"] = {
+        "linear"   : _measure_sparsity(model),
+        "global"   : SparsityMetrics.measure(model)["global"],
+        "per_layer": _measure_layer_sparsity(model),
+    }
     _log_results("PRUNED", pruned_results)
 
     # ── 4. Save ───────────────────────────────────────────────────────── #
@@ -444,7 +454,7 @@ def _print_summary(history: List[Dict[str, Any]], datasets: List[str]) -> None:
     ppl_cols = [f"perplexity_{d}" for d in datasets]
     header = (
         f"  {'Stage':<8s} | {'Target':>8s} | {'Prunable':>9s} | "
-        f"{'This step':>9s} | {'Time (s)':>8s}"
+        f"{'This step':>9s} | {'Linear':>7s} | {'Global':>7s} | {'Time (s)':>8s}"
     )
     for c in ppl_cols:
         header += f" | {c.replace('perplexity_', 'PPL '):>14s}"
@@ -456,6 +466,10 @@ def _print_summary(history: List[Dict[str, Any]], datasets: List[str]) -> None:
             f"  {('Stage ' + str(e['stage'])) if e['stage'] else 'Baseline':<8s} | "
             f"{e['target_sparsity']:>8.1%} | {e['prunable_sparsity']:>9.2%} | "
             + (f"{'+' + format(e['delta_sparsity'], '.2%'):>9s} | " if "delta_sparsity" in e else f"{'-':>9s} | ")
+            + "".join(
+                f"{format(e[key], '.2%') if key in e else '-':>7s} | "
+                for key in ("linear_sparsity", "global_sparsity")
+            )
             + f"{e.get('elapsed_seconds', 0.0):>8.1f}"
         )
         for c in ppl_cols:

@@ -585,6 +585,8 @@ class KFACOBDDiffusionPruner(BasePruner):
         # weightings (snr, inv_linear, exp_decay, ...) share the KFAC-OBS
         # weight builder so both methods weight timesteps identically.
         custom_weights = None
+        if self.agg_method == "snr_weighted":   # name used in compare_pruning_strategies.py
+            self.agg_method = "snr"
         if self.agg_method not in ("sum", "mean", "log_decay", "log_weighted", "weighted", "log"):
             # Local import: kfac_obs_diffusion imports from this module.
             from methods.kfac_obs_diffusion import _build_timestep_weights
