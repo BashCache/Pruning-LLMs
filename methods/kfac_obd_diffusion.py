@@ -38,6 +38,7 @@ Aggregated score (used for pruning decision)
 import logging
 import math
 import os
+import re
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -580,11 +581,34 @@ class KFACOBDDiffusionPruner(BasePruner):
             )
 
         # ── Aggregate across timesteps ─────────────────────────────── #
+        # The score store implements sum / mean / log_decay itself; other
+        # weightings (snr, inv_linear, exp_decay, ...) share the KFAC-OBS
+        # weight builder so both methods weight timesteps identically.
+        custom_weights = None
+        if self.agg_method not in ("sum", "mean", "log_decay", "log_weighted", "weighted", "log"):
+            # Local import: kfac_obs_diffusion imports from this module.
+            from methods.kfac_obs_diffusion import _build_timestep_weights
+            known = ("inv_linear", "inv_sqrt", "inv_quadratic", "exp_decay", "cosine_decay", "snr")
+            if self.agg_method not in known:
+                raise ValueError(
+                    f"Unknown agg_method '{self.agg_method}' for kfac_obd_diffusion. "
+                    f"Choose from: sum, mean, log_decay, {', '.join(known)}"
+                )
+            custom_weights = _build_timestep_weights(
+                self.agg_method, self.score_store._timesteps,
+                T_total=self.total_timesteps,
+                alpha_min=self.alpha_min, alpha_max=self.alpha_max,
+            )
+            logger.info(
+                f"  [KFACOBDDiff] '{self.agg_method}' timestep weights: "
+                f"{ {t: round(w, 4) for t, w in sorted(custom_weights.items())} }"
+            )
         self.score_store.aggregate(
             method          = self.agg_method,
             total_timesteps = self.total_timesteps,
             alpha_min       = self.alpha_min,
             alpha_max       = self.alpha_max,
+            custom_weights  = custom_weights,
         )
 
         logger.info(self.score_store.summary())
@@ -610,6 +634,21 @@ class KFACOBDDiffusionPruner(BasePruner):
         """
         Apply structured pruning masks for paired MLP layers (up_proj / ff_proj and
         down_proj / ff_out) and Attention layers (q, k, v, attn_out).
+
+        Three phases:
+          1. Score structural units per block (MLP intermediate channels;
+             attention heads or channels) by coupling the per-layer scores.
+          2. Choose which units to keep, according to sparsity scope:
+               - layerwise (local / layerwise_custom): each block's MLP and
+                 attention are pruned to the target independently;
+               - global: all MLP channels across blocks are ranked jointly,
+                 and all attention units jointly, so the target holds overall
+                 while per-block sparsity varies.  Each block keeps at least
+                 one unit; `max_layer_sparsity` optionally caps any block.
+             Units already pruned (all-zero weights, e.g. from an earlier
+             iterative stage) always rank lowest, so they stay pruned and
+             count toward the target.
+          3. Apply the keep masks, then log a per-block summary.
         """
         prunable_layers = self._get_prunable_layers()
 
@@ -620,228 +659,45 @@ class KFACOBDDiffusionPruner(BasePruner):
             blocks[prefix].append((name, module))
 
         processed_layers = set()
-        coupling_mode = self._get_arg("coupling_mode", "geometric")
+        coupling_mode      = self._get_arg("coupling_mode", "geometric")
         attn_coupling_mode = self._get_arg("attn_coupling_mode", "head")
 
+        # ── 1. Unit scores per block ───────────────────────────────── #
+        mlp_groups : List[Dict[str, Any]] = []
+        attn_groups: List[Dict[str, Any]] = []
         for prefix, block_layers in blocks.items():
-            # ── 1. MLP Channels Coupling ───────────────────────────────── #
-            up_layers = [(n, m) for n, m in block_layers if self._is_up_proj(n)]
-            down_layers = [(n, m) for n, m in block_layers if self._is_down_proj(n)]
-
-            if up_layers and down_layers:
-                all_up_scores = [scores.get(n) for n, _ in up_layers if scores.get(n) is not None]
-                all_down_scores = [scores.get(n) for n, _ in down_layers if scores.get(n) is not None]
-
-                if all_up_scores and all_down_scores:
-                    u_scores_1d = [s.mean(dim=1) if s.dim() == 2 else s for s in all_up_scores]
-                    d_scores_1d = [s.mean(dim=0) if s.dim() == 2 else s for s in all_down_scores]
-
-                    if coupling_mode == "sum":
-                        coupled_score = torch.stack(u_scores_1d).sum(dim=0) + torch.stack(d_scores_1d).sum(dim=0)
-                    elif coupling_mode == "geometric":
-                        avg_up = torch.stack(u_scores_1d).mean(dim=0)
-                        avg_down = torch.stack(d_scores_1d).mean(dim=0)
-                        coupled_score = torch.sqrt(torch.clamp(avg_up * avg_down, min=1e-12))
-                    elif coupling_mode == "harmonic":
-                        avg_up = torch.stack(u_scores_1d).mean(dim=0)
-                        avg_down = torch.stack(d_scores_1d).mean(dim=0)
-                        coupled_score = (2.0 * avg_up * avg_down) / (avg_up + avg_down + 1e-12)
-                    else:
-                        avg_up = torch.stack(u_scores_1d).mean(dim=0)
-                        avg_down = torch.stack(d_scores_1d).mean(dim=0)
-                        coupled_score = 0.5 * (avg_up + avg_down)
-
-                    d_ff           = coupled_score.numel()
-                    layer_sparsity = self._layer_sparsity(up_layers[0][0])
-                    k              = max(1, int(math.ceil(d_ff * layer_sparsity)))
-                    keep_count     = max(1, d_ff - k)
-                    top_idx        = torch.topk(coupled_score, k=keep_count, largest=True).indices
-                    mask_1d        = torch.zeros(d_ff, dtype=torch.bool, device=coupled_score.device)
-                    mask_1d[top_idx] = True   # (d_ff,) keep mask
-
-                    # Apply to up-projections (rows)
-                    for u_name, u_module in up_layers:
-                        W_u = u_module.weight
-                        mask_up = mask_1d.unsqueeze(1).expand_as(W_u)
-                        self._apply_mask(u_module, mask_up)
-                        if u_module.bias is not None:
-                            with torch.no_grad():
-                                u_module.bias.data *= mask_1d.to(
-                                    device=u_module.bias.device,
-                                    dtype=u_module.bias.dtype
-                                )
-                        actual_sp = (~mask_up).float().mean().item()
-                        logger.info(
-                            f"  [KFACOBDDiff] {u_name} (Coupled Row): "
-                            f"pruned to {actual_sp:.1%} sparsity"
-                        )
-                        processed_layers.add(u_name)
-
-                    # Apply to down-projections (cols)
-                    for d_name, d_module in down_layers:
-                        W_d = d_module.weight
-                        mask_down = mask_1d.unsqueeze(0).expand_as(W_d)
-                        self._apply_mask(d_module, mask_down)
-                        actual_sp = (~mask_down).float().mean().item()
-                        logger.info(
-                            f"  [KFACOBDDiff] {d_name} (Coupled Col): "
-                            f"pruned to {actual_sp:.1%} sparsity"
-                        )
-                        processed_layers.add(d_name)
-
-            # ── 2. Attention Coupling (Head vs Channel vs None) ────────── #
+            g = self._mlp_unit_group(prefix, block_layers, scores, coupling_mode)
+            if g is not None:
+                mlp_groups.append(g)
+                processed_layers.update(n for n, _ in g["up"] + g["down"])
             if attn_coupling_mode in ("head", "channel"):
-                q_layers = [(n, m) for n, m in block_layers if self._is_q_proj(n)]
-                k_layers = [(n, m) for n, m in block_layers if self._is_k_proj(n)]
-                v_layers = [(n, m) for n, m in block_layers if self._is_v_proj(n)]
-                o_layers = [(n, m) for n, m in block_layers if self._is_attn_out(n)]
+                a = self._attn_unit_group(prefix, block_layers, scores, attn_coupling_mode)
+                if a is not None:
+                    attn_groups.append(a)
+                    processed_layers.update(n for n, _ in a["q"] + a["k"] + a["v"] + a["o"])
 
-                if q_layers and o_layers:
-                    q_name, q_module = q_layers[0]
-                    o_name, o_module = o_layers[0]
-                    q_score = scores.get(q_name)
-                    o_score = scores.get(o_name)
+        # ── 2. Select units to keep ────────────────────────────────── #
+        scope = self._scope_name()
+        logger.info(
+            f"  [KFACOBDDiff] Sparsity scope: {scope} "
+            f"(MLP groups={len(mlp_groups)}, attention groups={len(attn_groups)}, "
+            f"attention unit={attn_coupling_mode})"
+        )
+        for pool in (mlp_groups, attn_groups):
+            if not pool:
+                continue
+            if scope == "global":
+                self._select_global(pool)
+            else:
+                self._select_layerwise(pool)
 
-                    if q_score is not None and o_score is not None:
-                        q_score_1d = q_score.mean(dim=1) if q_score.dim() == 2 else q_score
-                        o_score_1d = o_score.mean(dim=0) if o_score.dim() == 2 else o_score
-                        d_model = q_score_1d.numel()
+        # ── 3. Apply masks ─────────────────────────────────────────── #
+        for g in mlp_groups:
+            self._apply_mlp_group(g)
+        for a in attn_groups:
+            self._apply_attn_group(a)
 
-                        if attn_coupling_mode == "head":
-                            # Head-wise coupled pruning
-                            cfg = getattr(self.model, "config", None)
-                            n_heads = getattr(cfg, "n_heads", getattr(cfg, "num_attention_heads", getattr(cfg, "n_head", 32)))
-                            n_kv_heads = getattr(cfg, "n_kv_heads", getattr(cfg, "num_key_value_heads", n_heads))
-                            if n_kv_heads is None:
-                                n_kv_heads = n_heads
-
-                            head_dim = d_model // n_heads
-                            g = max(1, n_heads // n_kv_heads)
-
-                            head_damages = torch.zeros(n_heads, device=q_score.device, dtype=q_score.dtype)
-
-                            k_score_1d = None
-                            if k_layers and scores.get(k_layers[0][0]) is not None:
-                                ks = scores.get(k_layers[0][0])
-                                k_score_1d = ks.mean(dim=1) if ks.dim() == 2 else ks
-
-                            v_score_1d = None
-                            if v_layers and scores.get(v_layers[0][0]) is not None:
-                                vs = scores.get(v_layers[0][0])
-                                v_score_1d = vs.mean(dim=1) if vs.dim() == 2 else vs
-
-                            for h_idx in range(n_heads):
-                                c_start = h_idx * head_dim
-                                c_end = (h_idx + 1) * head_dim
-
-                                dq = q_score_1d[c_start:c_end].sum()
-                                do = o_score_1d[c_start:c_end].sum()
-
-                                h_kv = h_idx // g
-                                kv_start = h_kv * head_dim
-                                kv_end = (h_kv + 1) * head_dim
-
-                                dk = k_score_1d[kv_start:kv_end].sum() / float(g) if k_score_1d is not None else 0.0
-                                dv = v_score_1d[kv_start:kv_end].sum() / float(g) if v_score_1d is not None else 0.0
-
-                                head_damages[h_idx] = dq + dk + dv + do
-
-                            layer_sp = self._layer_sparsity(q_name)
-                            k_prune = max(1, int(math.ceil(n_heads * layer_sp)))
-                            keep_count = max(1, n_heads - k_prune)
-                            top_head_idx = torch.topk(head_damages, k=keep_count, largest=True).indices
-
-                            head_keep_mask = torch.zeros(n_heads, dtype=torch.bool, device=q_score.device)
-                            head_keep_mask[top_head_idx] = True
-
-                            q_o_mask_1d = head_keep_mask.repeat_interleave(head_dim)
-
-                            kv_head_keep_mask = torch.zeros(n_kv_heads, dtype=torch.bool, device=q_score.device)
-                            for h_kv in range(n_kv_heads):
-                                kv_head_keep_mask[h_kv] = head_keep_mask[h_kv * g : (h_kv + 1) * g].any()
-                            kv_mask_1d = kv_head_keep_mask.repeat_interleave(head_dim)
-
-                            for q_n, q_m in q_layers:
-                                mask_q = q_o_mask_1d.unsqueeze(1).expand_as(q_m.weight)
-                                self._apply_mask(q_m, mask_q)
-                                processed_layers.add(q_n)
-                                actual_sp = (~mask_q).float().mean().item()
-                                logger.info(f"  [KFACOBDDiff] {q_n} (Coupled Head Row): pruned to {actual_sp:.1%} sparsity")
-
-                            for k_n, k_m in k_layers:
-                                mask_k = kv_mask_1d.unsqueeze(1).expand_as(k_m.weight)
-                                self._apply_mask(k_m, mask_k)
-                                processed_layers.add(k_n)
-                                actual_sp = (~mask_k).float().mean().item()
-                                logger.info(f"  [KFACOBDDiff] {k_n} (Coupled Head Row): pruned to {actual_sp:.1%} sparsity")
-
-                            for v_n, v_m in v_layers:
-                                mask_v = kv_mask_1d.unsqueeze(1).expand_as(v_m.weight)
-                                self._apply_mask(v_m, mask_v)
-                                processed_layers.add(v_n)
-                                actual_sp = (~mask_v).float().mean().item()
-                                logger.info(f"  [KFACOBDDiff] {v_n} (Coupled Head Row): pruned to {actual_sp:.1%} sparsity")
-
-                            for o_n, o_m in o_layers:
-                                mask_o = q_o_mask_1d.unsqueeze(0).expand_as(o_m.weight)
-                                self._apply_mask(o_m, mask_o)
-                                processed_layers.add(o_n)
-                                actual_sp = (~mask_o).float().mean().item()
-                                logger.info(f"  [KFACOBDDiff] {o_n} (Coupled Head Col): pruned to {actual_sp:.1%} sparsity")
-
-                        elif attn_coupling_mode == "channel":
-                            # Channel-wise coupled pruning across Q, K, V output rows and O input columns
-                            k_score_1d = scores.get(k_layers[0][0]) if k_layers and scores.get(k_layers[0][0]) is not None else None
-                            if k_score_1d is not None:
-                                k_score_1d = k_score_1d.mean(dim=1) if k_score_1d.dim() == 2 else k_score_1d
-
-                            v_score_1d = scores.get(v_layers[0][0]) if v_layers and scores.get(v_layers[0][0]) is not None else None
-                            if v_score_1d is not None:
-                                v_score_1d = v_score_1d.mean(dim=1) if v_score_1d.dim() == 2 else v_score_1d
-
-                            channel_damages = q_score_1d + o_score_1d
-                            if k_score_1d is not None and k_score_1d.shape == q_score_1d.shape:
-                                channel_damages += k_score_1d
-                            if v_score_1d is not None and v_score_1d.shape == q_score_1d.shape:
-                                channel_damages += v_score_1d
-
-                            layer_sp = self._layer_sparsity(q_name)
-                            k_prune = max(1, int(math.ceil(d_model * layer_sp)))
-                            keep_count = max(1, d_model - k_prune)
-                            top_idx = torch.topk(channel_damages, k=keep_count, largest=True).indices
-
-                            mask_1d = torch.zeros(d_model, dtype=torch.bool, device=q_score.device)
-                            mask_1d[top_idx] = True
-
-                            for q_n, q_m in q_layers:
-                                mask_q = mask_1d.unsqueeze(1).expand_as(q_m.weight)
-                                self._apply_mask(q_m, mask_q)
-                                processed_layers.add(q_n)
-                                actual_sp = (~mask_q).float().mean().item()
-                                logger.info(f"  [KFACOBDDiff] {q_n} (Coupled Channel Row): pruned to {actual_sp:.1%} sparsity")
-
-                            for k_n, k_m in k_layers:
-                                sub_mask = mask_1d[:k_m.weight.shape[0]]
-                                mask_k = sub_mask.unsqueeze(1).expand_as(k_m.weight)
-                                self._apply_mask(k_m, mask_k)
-                                processed_layers.add(k_n)
-                                actual_sp = (~mask_k).float().mean().item()
-                                logger.info(f"  [KFACOBDDiff] {k_n} (Coupled Channel Row): pruned to {actual_sp:.1%} sparsity")
-
-                            for v_n, v_m in v_layers:
-                                sub_mask = mask_1d[:v_m.weight.shape[0]]
-                                mask_v = sub_mask.unsqueeze(1).expand_as(v_m.weight)
-                                self._apply_mask(v_m, mask_v)
-                                processed_layers.add(v_n)
-                                actual_sp = (~mask_v).float().mean().item()
-                                logger.info(f"  [KFACOBDDiff] {v_n} (Coupled Channel Row): pruned to {actual_sp:.1%} sparsity")
-
-                            for o_n, o_m in o_layers:
-                                mask_o = mask_1d.unsqueeze(0).expand_as(o_m.weight)
-                                self._apply_mask(o_m, mask_o)
-                                processed_layers.add(o_n)
-                                actual_sp = (~mask_o).float().mean().item()
-                                logger.info(f"  [KFACOBDDiff] {o_n} (Coupled Channel Col): pruned to {actual_sp:.1%} sparsity")
+        self._log_unit_summary(mlp_groups, attn_groups)
 
         # Fallback for unpaired layers
         for name, module in prunable_layers:
@@ -858,6 +714,284 @@ class KFACOBDDiffusionPruner(BasePruner):
             logger.info(
                 f"  [KFACOBDDiff] {name}: pruned to {actual_sp:.1%} sparsity"
             )
+
+    # ------------------------------------------------------------------ #
+    #  apply_pruning helpers                                             #
+    # ------------------------------------------------------------------ #
+    def _scope_name(self) -> str:
+        scope = getattr(getattr(self.config, "sparsity", None), "scope", None)
+        value = getattr(scope, "value", scope)
+        return "global" if value == "global" else "layerwise"
+
+    @staticmethod
+    def _to_1d(score: torch.Tensor, dim: int) -> torch.Tensor:
+        return score.mean(dim=dim) if score.dim() == 2 else score
+
+    def _mlp_unit_group(self, prefix, block_layers, scores, coupling_mode) -> Optional[Dict[str, Any]]:
+        """Coupled per-channel scores for one block's MLP (None if not prunable)."""
+        up_layers   = [(n, m) for n, m in block_layers if self._is_up_proj(n)]
+        down_layers = [(n, m) for n, m in block_layers if self._is_down_proj(n)]
+        if not (up_layers and down_layers):
+            return None
+        all_up_scores   = [scores.get(n) for n, _ in up_layers if scores.get(n) is not None]
+        all_down_scores = [scores.get(n) for n, _ in down_layers if scores.get(n) is not None]
+        if not (all_up_scores and all_down_scores):
+            return None
+
+        u_scores_1d = [self._to_1d(s, 1) for s in all_up_scores]
+        d_scores_1d = [self._to_1d(s, 0) for s in all_down_scores]
+        if coupling_mode == "sum":
+            coupled_score = torch.stack(u_scores_1d).sum(dim=0) + torch.stack(d_scores_1d).sum(dim=0)
+        else:
+            avg_up   = torch.stack(u_scores_1d).mean(dim=0)
+            avg_down = torch.stack(d_scores_1d).mean(dim=0)
+            if coupling_mode == "geometric":
+                coupled_score = torch.sqrt(torch.clamp(avg_up * avg_down, min=1e-12))
+            elif coupling_mode == "harmonic":
+                coupled_score = (2.0 * avg_up * avg_down) / (avg_up + avg_down + 1e-12)
+            else:
+                coupled_score = 0.5 * (avg_up + avg_down)
+
+        # A channel is alive if any up-projection row is non-zero.
+        alive = torch.zeros(coupled_score.numel(), dtype=torch.bool, device=coupled_score.device)
+        for _, u_module in up_layers:
+            alive |= (u_module.weight.data != 0).any(dim=1).to(alive.device)
+
+        return {
+            "prefix"  : prefix,
+            "kind"    : "channel",
+            "score"   : coupled_score.float(),
+            "alive"   : alive,
+            "sparsity": self._layer_sparsity(up_layers[0][0]),
+            "up"      : up_layers,
+            "down"    : down_layers,
+        }
+
+    def _attn_unit_group(self, prefix, block_layers, scores, attn_coupling_mode) -> Optional[Dict[str, Any]]:
+        """Per-head or per-channel attention scores for one block (None if not prunable)."""
+        q_layers = [(n, m) for n, m in block_layers if self._is_q_proj(n)]
+        k_layers = [(n, m) for n, m in block_layers if self._is_k_proj(n)]
+        v_layers = [(n, m) for n, m in block_layers if self._is_v_proj(n)]
+        o_layers = [(n, m) for n, m in block_layers if self._is_attn_out(n)]
+        if not (q_layers and o_layers):
+            return None
+        q_name, q_module = q_layers[0]
+        o_name, o_module = o_layers[0]
+        q_score = scores.get(q_name)
+        o_score = scores.get(o_name)
+        if q_score is None or o_score is None:
+            return None
+
+        q_score_1d = self._to_1d(q_score, 1)
+        o_score_1d = self._to_1d(o_score, 0)
+        k_score_1d = None
+        if k_layers and scores.get(k_layers[0][0]) is not None:
+            k_score_1d = self._to_1d(scores.get(k_layers[0][0]), 1)
+        v_score_1d = None
+        if v_layers and scores.get(v_layers[0][0]) is not None:
+            v_score_1d = self._to_1d(scores.get(v_layers[0][0]), 1)
+        d_model = q_score_1d.numel()
+
+        # Channel alive if its q row or o column is non-zero.
+        alive_ch = (
+            (q_module.weight.data != 0).any(dim=1) | (o_module.weight.data != 0).any(dim=0)
+        ).to(q_score_1d.device)
+
+        group: Dict[str, Any] = {
+            "prefix"  : prefix,
+            "sparsity": self._layer_sparsity(q_name),
+            "q": q_layers, "k": k_layers, "v": v_layers, "o": o_layers,
+        }
+
+        if attn_coupling_mode == "head":
+            # NOTE: GQA/MQA – K/V heads are shared by g = n_heads / n_kv_heads
+            # query heads; their scores are split evenly across the group and a
+            # KV head is kept if any query head in its group is kept.
+            cfg = getattr(self.model, "config", None)
+            n_heads = getattr(cfg, "n_heads", getattr(cfg, "num_attention_heads", getattr(cfg, "n_head", 32)))
+            n_kv_heads = getattr(cfg, "n_kv_heads", getattr(cfg, "num_key_value_heads", n_heads))
+            if n_kv_heads is None:
+                n_kv_heads = n_heads
+            head_dim = d_model // n_heads
+            g = max(1, n_heads // n_kv_heads)
+
+            head_damages = torch.zeros(n_heads, device=q_score_1d.device, dtype=torch.float32)
+            for h_idx in range(n_heads):
+                c_start, c_end = h_idx * head_dim, (h_idx + 1) * head_dim
+                dq = q_score_1d[c_start:c_end].sum()
+                do = o_score_1d[c_start:c_end].sum()
+                h_kv = h_idx // g
+                kv_start, kv_end = h_kv * head_dim, (h_kv + 1) * head_dim
+                dk = k_score_1d[kv_start:kv_end].sum() / float(g) if k_score_1d is not None else 0.0
+                dv = v_score_1d[kv_start:kv_end].sum() / float(g) if v_score_1d is not None else 0.0
+                head_damages[h_idx] = dq + dk + dv + do
+
+            group.update({
+                "kind"      : "head",
+                "score"     : head_damages,
+                "alive"     : alive_ch.view(n_heads, head_dim).any(dim=1),
+                "head_dim"  : head_dim,
+                "n_kv_heads": n_kv_heads,
+                "g"         : g,
+            })
+        else:
+            channel_damages = (q_score_1d + o_score_1d).float()
+            if k_score_1d is not None and k_score_1d.shape == q_score_1d.shape:
+                channel_damages += k_score_1d
+            if v_score_1d is not None and v_score_1d.shape == q_score_1d.shape:
+                channel_damages += v_score_1d
+            group.update({"kind": "channel", "score": channel_damages, "alive": alive_ch})
+        return group
+
+    @staticmethod
+    def _ranking_score(group: Dict[str, Any]) -> torch.Tensor:
+        """Scores with already-pruned units forced to the bottom."""
+        s = group["score"].float().clone()
+        s[~group["alive"].to(s.device)] = float("-inf")
+        return s
+
+    def _select_layerwise(self, pool: List[Dict[str, Any]]) -> None:
+        """Prune each group to its own target sparsity."""
+        for grp in pool:
+            n = grp["score"].numel()
+            n_prune    = max(1, int(math.ceil(n * grp["sparsity"])))
+            keep_count = max(1, n - n_prune)
+            keep_idx   = torch.topk(self._ranking_score(grp), k=keep_count, largest=True).indices
+            keep = torch.zeros(n, dtype=torch.bool, device=grp["score"].device)
+            keep[keep_idx] = True
+            grp["keep"] = keep
+
+    def _select_global(self, pool: List[Dict[str, Any]]) -> None:
+        """Rank units of all groups in the pool jointly and prune the lowest."""
+        target = float(pool[0]["sparsity"])
+        max_sp = self._get_arg("max_layer_sparsity", None)
+        sizes  = [grp["score"].numel() for grp in pool]
+        total  = sum(sizes)
+
+        ranked = []
+        for grp, n in zip(pool, sizes):
+            s = self._ranking_score(grp).cpu()
+            # Protect each group's best units so no block is emptied (or, with
+            # max_layer_sparsity, pruned beyond the cap).
+            n_protect = 1
+            if max_sp is not None:
+                n_protect = max(1, int(math.ceil(n * (1.0 - float(max_sp)))))
+            s[torch.topk(s, k=min(n_protect, n), largest=True).indices] = float("inf")
+            ranked.append(s)
+        flat = torch.cat(ranked)
+
+        n_prune   = int(math.ceil(total * target))
+        prunable  = int((flat != float("inf")).sum().item())   # everything not protected
+        if n_prune > prunable:
+            logger.warning(
+                f"  [KFACOBDDiff] Global target {target:.2%} needs {n_prune} units but only "
+                f"{prunable} are prunable under the per-block limits; pruning {prunable}."
+            )
+            n_prune = prunable
+
+        prune_idx = torch.topk(flat, k=n_prune, largest=False).indices
+        keep_flat = torch.ones(total, dtype=torch.bool)
+        keep_flat[prune_idx] = False
+
+        offset = 0
+        for grp, n in zip(pool, sizes):
+            grp["keep"] = keep_flat[offset:offset + n].to(grp["score"].device)
+            offset += n
+
+    def _apply_mlp_group(self, grp: Dict[str, Any]) -> None:
+        mask_1d = grp["keep"]
+        for u_name, u_module in grp["up"]:
+            mask_up = mask_1d.to(u_module.weight.device).unsqueeze(1).expand_as(u_module.weight)
+            self._apply_mask(u_module, mask_up)
+            if u_module.bias is not None:
+                with torch.no_grad():
+                    u_module.bias.data *= mask_1d.to(device=u_module.bias.device, dtype=u_module.bias.dtype)
+            logger.info(
+                f"  [KFACOBDDiff] {u_name} (Coupled Row): "
+                f"pruned to {(~mask_up).float().mean().item():.1%} sparsity"
+            )
+        for d_name, d_module in grp["down"]:
+            mask_down = mask_1d.to(d_module.weight.device).unsqueeze(0).expand_as(d_module.weight)
+            self._apply_mask(d_module, mask_down)
+            logger.info(
+                f"  [KFACOBDDiff] {d_name} (Coupled Col): "
+                f"pruned to {(~mask_down).float().mean().item():.1%} sparsity"
+            )
+
+    def _apply_attn_group(self, grp: Dict[str, Any]) -> None:
+        keep = grp["keep"]
+        if grp["kind"] == "head":
+            head_dim, g, n_kv_heads = grp["head_dim"], grp["g"], grp["n_kv_heads"]
+            q_o_mask_1d = keep.repeat_interleave(head_dim)
+            kv_head_keep = torch.stack([keep[h * g:(h + 1) * g].any() for h in range(n_kv_heads)])
+            kv_mask_1d = kv_head_keep.repeat_interleave(head_dim)
+            row_masks = {"q": q_o_mask_1d, "k": kv_mask_1d, "v": kv_mask_1d}
+            o_mask_1d, tag = q_o_mask_1d, "Head"
+        else:
+            row_masks = {"q": keep, "k": keep, "v": keep}
+            o_mask_1d, tag = keep, "Channel"
+
+        for key in ("q", "k", "v"):
+            for n, m in grp[key]:
+                mask_1d = row_masks[key][:m.weight.shape[0]].to(m.weight.device)
+                mask = mask_1d.unsqueeze(1).expand_as(m.weight)
+                self._apply_mask(m, mask)
+                logger.info(
+                    f"  [KFACOBDDiff] {n} (Coupled {tag} Row): "
+                    f"pruned to {(~mask).float().mean().item():.1%} sparsity"
+                )
+        for n, m in grp["o"]:
+            mask = o_mask_1d.to(m.weight.device).unsqueeze(0).expand_as(m.weight)
+            self._apply_mask(m, mask)
+            logger.info(
+                f"  [KFACOBDDiff] {n} (Coupled {tag} Col): "
+                f"pruned to {(~mask).float().mean().item():.1%} sparsity"
+            )
+
+    def _log_unit_summary(self, mlp_groups: List[Dict[str, Any]], attn_groups: List[Dict[str, Any]]) -> None:
+        """Per-block table of pruned units: cumulative and newly pruned this step."""
+        if not mlp_groups and not attn_groups:
+            return
+
+        def _counts(grp):
+            keep, alive = grp["keep"].cpu(), grp["alive"].cpu()
+            n = keep.numel()
+            return n, int((~keep).sum()), int((~keep & alive).sum())
+
+        def _block_key(prefix):
+            # MLP and attention prefixes can differ (e.g. 'layers.3' vs
+            # 'layers.3.self_attn'); key rows by block index when present.
+            m = re.search(r"\.(?:blocks|layers|h)\.(\d+)", "." + prefix)
+            return (0, int(m.group(1))) if m else (1, prefix)
+
+        rows = {}
+        for grp in mlp_groups:
+            rows.setdefault(_block_key(grp["prefix"]), {})["mlp"] = _counts(grp)
+        for grp in attn_groups:
+            rows.setdefault(_block_key(grp["prefix"]), {})["attn"] = _counts(grp)
+        attn_unit = attn_groups[0]["kind"] + "s" if attn_groups else "units"
+
+        def _cell(c):
+            if c is None:
+                return f"{'-':>28s}"
+            n, pruned, new = c
+            return f"{pruned:>6,}/{n:<6,} {pruned / n:>6.1%} (+{new:,})".rjust(28)
+
+        logger.info(f"  [KFACOBDDiff] Units pruned per block (total pruned / units, sparsity, +new this step)")
+        logger.info(f"    {'block':<10s} {'MLP channels':>28s} {'attention ' + attn_unit:>28s}")
+        tot = {"mlp": [0, 0, 0], "attn": [0, 0, 0]}
+        for key in sorted(rows):
+            r = rows[key]
+            label = str(key[1])
+            logger.info(f"    {label:<10s} {_cell(r.get('mlp'))} {_cell(r.get('attn'))}")
+            for key in ("mlp", "attn"):
+                if key in r:
+                    tot[key] = [a + b for a, b in zip(tot[key], r[key])]
+        logger.info(
+            f"    {'TOTAL':<10s} "
+            f"{_cell(tuple(tot['mlp']) if tot['mlp'][0] else None)} "
+            f"{_cell(tuple(tot['attn']) if tot['attn'][0] else None)}"
+        )
 
 
     # ------------------------------------------------------------------ #

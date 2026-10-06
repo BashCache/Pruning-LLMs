@@ -9,6 +9,20 @@ from data.calibration import _load_wikitext2, _load_c4
 logger = logging.getLogger(__name__)
 
 
+def _datasets_list_feature_compat() -> None:
+    """
+    Hub dataset metadata written by datasets>=4 uses the 'List' feature type,
+    which datasets<4 (the newest available on Python 3.8) resolves to
+    typing.List and crashes on.  'List' replaced 'Sequence', so map it back.
+    """
+    try:
+        from datasets.features import features as _f
+    except ImportError:
+        return
+    if "List" not in _f._FEATURE_TYPES:
+        _f._FEATURE_TYPES["List"] = _f.Sequence
+
+
 class Evaluator:
     """
     Runs perplexity and (optionally) downstream task evaluation.
@@ -188,15 +202,26 @@ class Evaluator:
             logger.warning("lm_eval not installed – skipping task evaluation.")
             return {}
 
+        _datasets_list_feature_compat()
+
         results = {}
         try:
             if self._is_diffusion_model():
-                model_args = f"model_path={getattr(self.config, 'model_name_or_path', '')},device={self.device}"
+                # Wrap the in-memory (pruned) model; loading from
+                # model_name_or_path would evaluate the original checkpoint.
+                from diffusion_eval_and_vis.eval_diffusion import LLaDiffusionLM
+                mc_num = getattr(self.config.eval, "task_mc_num", 128)
+                lm = LLaDiffusionLM(
+                    model      = self.model,
+                    tokenizer  = self.tokenizer,
+                    mc_num     = mc_num,
+                    batch_size = math.gcd(mc_num, getattr(self.config.eval, "task_mc_batch_size", 8)),
+                )
                 task_results = lm_eval.simple_evaluate(
-                    model="llada_diffusion",
-                    model_args=model_args,
+                    model=lm,
                     tasks=self.config.eval.tasks,
                     num_fewshot=0,
+                    limit=self.config.eval.limit,
                 )
             else:
                 from lm_eval.models.huggingface import HFLM

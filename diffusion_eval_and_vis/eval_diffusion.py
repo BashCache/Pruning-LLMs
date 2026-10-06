@@ -36,6 +36,7 @@ import math
 import os
 import random
 import sys
+from typing import Optional
 
 import numpy as np
 import torch
@@ -361,9 +362,31 @@ if _HAS_LM_EVAL:
             gen_length: int = 512,
             block_length: int = 512,
             remasking: str = "low_confidence",
+            model: Optional[PreTrainedModel] = None,
+            tokenizer=None,
             **kwargs,
         ):
             super().__init__()
+
+            if model is not None:
+                # Wrap an already-loaded (e.g. freshly pruned) model instead of
+                # reloading weights from model_path.
+                assert tokenizer is not None, "tokenizer is required when passing model"
+                self._accelerator = None
+                self._rank = 0
+                self._world_size = 1
+                self.model = model
+                self.tokenizer = tokenizer
+                self.mask_id = (
+                    getattr(self.model.config, "mask_token_id", None)
+                    or getattr(self.tokenizer, "mask_token_id", None)
+                    or mask_id
+                )
+                self._device = next(model.parameters()).device
+                self.model.eval()
+                self._init_eval_settings(batch_size, mc_num, is_check_greedy, cfg,
+                                         steps, gen_length, block_length, remasking)
+                return
 
             # Multi-GPU via accelerate
             self._accelerator = None
@@ -414,7 +437,11 @@ if _HAS_LM_EVAL:
                 self.model = self.model.to(self._device)
 
             self.model.eval()
+            self._init_eval_settings(batch_size, mc_num, is_check_greedy, cfg,
+                                     steps, gen_length, block_length, remasking)
 
+        def _init_eval_settings(self, batch_size, mc_num, is_check_greedy, cfg,
+                                steps, gen_length, block_length, remasking) -> None:
             self.batch_size_per_gpu = int(batch_size)
             self.mc_num = int(mc_num)
             assert self.mc_num % self.batch_size_per_gpu == 0, \

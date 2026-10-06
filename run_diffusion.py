@@ -80,7 +80,7 @@ logger = logging.getLogger(__name__)
 #  CLI                                                                       #
 # ======================================================================== #
 
-def parse_args() -> argparse.Namespace:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description=(
             "Kronecker-OBD structural pruning for discrete diffusion "
@@ -154,7 +154,23 @@ def parse_args() -> argparse.Namespace:
     sparse_g.add_argument(
         "--sparsity_scope",
         default="global",
-        choices=["global", "local", "layerwise_custom"],
+        choices=["global", "layerwise", "local", "layerwise_custom"],
+        help=(
+            "'global': rank MLP channels (and attention heads/channels) of all "
+            "blocks jointly, so per-block sparsity varies while the overall "
+            "target is met.  'layerwise' (= 'local'): prune every block to the "
+            "target.  'layerwise_custom': per-layer targets from the config map."
+        ),
+    )
+    sparse_g.add_argument(
+        "--max_layer_sparsity",
+        type=float,
+        default=None,
+        metavar="RATIO",
+        help=(
+            "With --sparsity_scope global: cap on the fraction of units removed "
+            "from any single block (default: no cap; each block keeps >= 1 unit)."
+        ),
     )
     sparse_g.add_argument(
         "--structured_dim",
@@ -165,6 +181,18 @@ def parse_args() -> argparse.Namespace:
             "Dimension to prune: 0 = rows (output neurons), "
             "1 = columns (input neurons), -1 = both (joint 2D structured)."
         ),
+    )
+    sparse_g.add_argument(
+        "--coupling_mode",
+        default=None,
+        choices=["geometric", "sum", "harmonic", "mean"],
+        help="MLP up/down channel score coupling (pruner default: geometric).",
+    )
+    sparse_g.add_argument(
+        "--attn_coupling_mode",
+        default=None,
+        choices=["head", "channel", "none"],
+        help="Attention Q/K/V/O coupling granularity (pruner default: head).",
     )
     sparse_g.add_argument(
         "--num_rounds",
@@ -402,6 +430,30 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=4,
     )
+    eval_g.add_argument(
+        "--eval_task_mc_num",
+        type=int,
+        default=128,
+        metavar="N",
+        help=(
+            "Monte Carlo masking samples per lm-eval request for diffusion "
+            "models (LLaDA protocol: 128).  Task-eval cost scales linearly."
+        ),
+    )
+    eval_g.add_argument(
+        "--eval_limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Evaluate only the first N examples of each lm-eval task (for quick checks).",
+    )
+    eval_g.add_argument(
+        "--eval_task_mc_batch_size",
+        type=int,
+        default=8,
+        metavar="B",
+        help="MC samples per forward pass during task evaluation.",
+    )
 
     # ── Misc ──────────────────────────────────────────────────────────── #
     misc_g = p.add_argument_group("Misc")
@@ -414,7 +466,11 @@ def parse_args() -> argparse.Namespace:
                         metavar="PATH",
                         help="Optional path to write logs to a file.")
 
-    return p.parse_args()
+    return p
+
+
+def parse_args() -> argparse.Namespace:
+    return build_parser().parse_args()
 
 
 # ======================================================================== #
@@ -460,6 +516,10 @@ def build_config(args: argparse.Namespace) -> PruningConfig:
         "alpha_max"        : args.alpha_max,
         "mv_lambda"        : args.mv_lambda,
         "reconstruct"      : not args.no_reconstruct,
+        # Structured coupling (None -> pruner default)
+        "coupling_mode"     : args.coupling_mode,
+        "attn_coupling_mode": args.attn_coupling_mode,
+        "max_layer_sparsity": args.max_layer_sparsity,
         # Calibration text data
         "cal_dataset"      : args.cal_dataset,
         "cal_samples"      : args.cal_samples,
@@ -496,7 +556,9 @@ def build_config(args: argparse.Namespace) -> PruningConfig:
         # ── sparsity ──────────────────────────────────────────────────── #
         sparsity = SparsityConfig(
             sparsity_type    = SparsityType(args.sparsity_type),
-            scope            = SparsityScope(args.sparsity_scope),
+            scope            = SparsityScope(
+                "local" if args.sparsity_scope == "layerwise" else args.sparsity_scope
+            ),
             target_sparsity  = args.sparsity,
             structured_dim   = args.structured_dim,
             n                = args.n,
@@ -509,6 +571,9 @@ def build_config(args: argparse.Namespace) -> PruningConfig:
             tasks      = args.eval_tasks,
             seq_len    = args.eval_seq_len,
             batch_size = args.eval_batch_size,
+            limit              = args.eval_limit,
+            task_mc_num        = args.eval_task_mc_num,
+            task_mc_batch_size = args.eval_task_mc_batch_size,
         ),
 
         # ── layer selection ───────────────────────────────────────────── #
@@ -566,8 +631,8 @@ def build_calibration_loader(args: argparse.Namespace, tokenizer):
 def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
-    torch.manual_seed(see.d)
-    if torch.cuda.is_avail0able():
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
     logger.debug(f"Global seed set to {seed}.")
 
@@ -665,7 +730,7 @@ def _print_banner(args: argparse.Namespace) -> None:
         "=" * 65,
         f"  Model              : {args.model}",
         f"  Output             : {args.output_dir}",
-        f"  Sparsity           : {args.sparsity:.0%}  ({args.sparsity_type})",
+        f"  Sparsity           : {args.sparsity:.0%}  ({args.sparsity_type}, scope={args.sparsity_scope})",
         f"  Calibration data   : {args.cal_dataset}  "
         f"(n={args.cal_samples}, seq={args.seq_len})",
         f"  Timesteps          : {args.num_timesteps}  "
