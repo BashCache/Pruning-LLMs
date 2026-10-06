@@ -559,23 +559,23 @@ def main():
     using_quantization = args.load_in_8bit or args.load_in_4bit
     if args.load_in_4bit:
         if BitsAndBytesConfig is not None:
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=dtype,
-        )
-        load_kwargs["quantization_config"] = bnb_config
-        logger.info("Using 4-bit NF4 quantization (bitsandbytes).")
+            bnb_config = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=dtype,
+            )
+            load_kwargs["quantization_config"] = bnb_config
+            logger.info("Using 4-bit NF4 quantization (bitsandbytes).")
         else:
             logger.warning("bitsandbytes not installed; falling back to standard precision. "
                            "Install with: pip install bitsandbytes")
             using_quantization = False
     elif args.load_in_8bit:
         if BitsAndBytesConfig is not None:
-        bnb_config = BitsAndBytesConfig(load_in_8bit=True)
-        load_kwargs["quantization_config"] = bnb_config
-        logger.info("Using 8-bit quantization (bitsandbytes).")
+            bnb_config = BitsAndBytesConfig(load_in_8bit=True)
+            load_kwargs["quantization_config"] = bnb_config
+            logger.info("Using 8-bit quantization (bitsandbytes).")
         else:
             logger.warning("bitsandbytes not installed; falling back to standard precision. "
                            "Install with: pip install bitsandbytes")
@@ -652,14 +652,14 @@ def main():
     # Use paged 8-bit AdamW when quantized to cut optimizer state memory ~4x
     if using_quantization:
         if PagedAdamW8bit is not None:
-        optimizer = PagedAdamW8bit(
-            model.parameters(),
-            lr=args.learning_rate,
-            weight_decay=args.weight_decay,
-            betas=(0.9, 0.95),
-        )
-        logger.info("Using PagedAdamW8bit optimizer (bitsandbytes).")
-    else:
+            optimizer = PagedAdamW8bit(
+                model.parameters(),
+                lr=args.learning_rate,
+                weight_decay=args.weight_decay,
+                betas=(0.9, 0.95),
+            )
+            logger.info("Using PagedAdamW8bit optimizer (bitsandbytes).")
+        else:
             logger.warning("bitsandbytes not available for optimizer; falling back to AdamW.")
             optimizer = torch.optim.AdamW(
                 model.parameters(),
@@ -807,6 +807,25 @@ def main():
         merged_model = model.merge_and_unload()
         merged_model.save_pretrained(merged_dir)
         tokenizer.save_pretrained(merged_dir)
+
+        # Sanitize auto_map in saved config.json to prevent dynamic module namespace mismatch
+        cfg_path = os.path.join(merged_dir, "config.json")
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, "r") as f:
+                    cfg_dict = json.load(f)
+                auto_map = cfg_dict.get("auto_map", {})
+                if isinstance(auto_map, dict):
+                    auto_cfg = auto_map.get("AutoConfig", "")
+                    auto_model = auto_map.get("AutoModelForCausalLM") or auto_map.get("AutoModel", "")
+                    if "--" in auto_model and "--" not in auto_cfg:
+                        repo_prefix = auto_model.split("--")[0]
+                        cfg_dict["auto_map"]["AutoConfig"] = f"{repo_prefix}--{auto_cfg}"
+                        with open(cfg_path, "w") as f:
+                            json.dump(cfg_dict, f, indent=2)
+            except Exception as exc:
+                logger.warning(f"Could not sanitize auto_map in {cfg_path}: {exc}")
+
         logger.info("Merged model saved successfully!")
 
     logger.info(f"All done! Results saved in {args.output_dir}")
