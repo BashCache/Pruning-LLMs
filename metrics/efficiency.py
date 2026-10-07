@@ -9,8 +9,6 @@ import torch.nn as nn
 
 logger = logging.getLogger(__name__)
 
-#TODO: Latency metrics needs to be properly implemented. 
-
 class EfficiencyMetrics:
 
     @staticmethod

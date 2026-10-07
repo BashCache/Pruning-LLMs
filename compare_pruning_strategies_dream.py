@@ -85,7 +85,9 @@ if PROJECT_ROOT not in sys.path:
 
 from config.base_config import SparsityConfig, SparsityScope, SparsityType
 from metrics.diffusion_pruning_score_store import PruningScoreStore
-from metrics.efficiency import EfficiencyMetrics
+from utils.pruning_utils import clone_raw_store, make_strategies, zero_cols, zero_rows
+from utils.sparsity import measure_sparsity
+from diffusion_eval_and_vis.lm_eval_utils import evaluate_tasks
 from data.calibration import _load_wikitext2, _load_c4
 
 # Re-use layer keywords & score computation helpers
@@ -115,453 +117,20 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-DREAM_MASK_TOKEN_ID_DEFAULT = 151666
-DREAM_BOS_TOKEN_ID_DEFAULT  = 151665
-DREAM_EOS_TOKEN_ID_DEFAULT  = 151643
-
-
-# ======================================================================== #
-#  Dream Model & Tokenizer Loader                                          #
-# ======================================================================== #
-
-def load_dream_model_and_tokenizer(
-    model_path: str,
-    dtype: str = "bfloat16",
-    device: str = "cuda",
-    trust_remote_code: bool = True,
-) -> Tuple[nn.Module, AutoTokenizer]:
-    """Load Dream discrete diffusion LM and configure its special tokens."""
-    torch_dtype = getattr(torch, dtype, torch.bfloat16)
-    logger.info(f"Loading Dream tokenizer from '{model_path}' ...")
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_path,
-        trust_remote_code=trust_remote_code,
-    )
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token or "<|endoftext|>"
-
-    # Ensure mask_token_id, bos_token_id, eos_token_id are properly mapped
-    mask_token_id = getattr(tokenizer, "mask_token_id", None) or DREAM_MASK_TOKEN_ID_DEFAULT
-    tokenizer.mask_token_id = mask_token_id
-    if tokenizer.bos_token is None:
-        tokenizer.bos_token = "<|beginoftext|>"
-    if tokenizer.eos_token is None:
-        tokenizer.eos_token = "<|endoftext|>"
-
-    logger.info(f"Loading Dream model from '{model_path}' ({dtype}) on {device} ...")
-    model = AutoModel.from_pretrained(
-        model_path,
-        torch_dtype=torch_dtype,
-        device_map=device,
-        trust_remote_code=trust_remote_code,
-    )
-
-    if not hasattr(model.config, "use_cache"):
-        model.config.use_cache = False
-    model.config.mask_token_id = mask_token_id
-
-    model.eval()
-    logger.info(
-        f"Dream Model loaded. Parameters: "
-        f"{sum(p.numel() for p in model.parameters()) / 1e9:.2f}B | "
-        f"mask_token_id={mask_token_id}, bos={tokenizer.bos_token_id}, eos={tokenizer.eos_token_id}"
-    )
-    return model, tokenizer
-
-
-# ======================================================================== #
-#  Dream lm-eval Adapter (Accurate Log-Likelihood Scoring)                  #
-# ======================================================================== #
-
-class DreamLM(_LM_base):
-    """
-    lm-evaluation-harness adapter for Dream Diffusion Language Models.
-    Faithfully implements the scoring and forward-process from:
-    https://github.com/DreamLM/Dream/tree/31f94a60d187e3fd481fee3bbc2c732eb94a879c/eval
-    """
-
-    def __init__(
-        self,
-        model: nn.Module,
-        tokenizer: AutoTokenizer,
-        batch_size: int = 32,
-        mc_num: int = 128,
-        device: str = "cuda",
-        add_bos_token: bool = True,
-        max_length: int = 2048,
-        nll_type: str = "mc",
-        log_type: str = "ftb",
-        sampling_eps: float = 1e-3,
-        classifier_free_guidance: float = 1.0,
-        diffusion_steps: int = 128,
-    ):
-        if _LM_base is not object:
-            super().__init__()
-
-        self.model = model
-        self.tokenizer = tokenizer
-        self._device = torch.device(device)
-        self.batch_size_per_gpu = int(batch_size)
-        self.mc_num = int(mc_num)
-        self._rank = 0
-        self._world_size = 1
-
-        self.add_bos_token = add_bos_token
-        self.max_length = max_length
-        self.nll_type = nll_type
-        self.log_type = log_type
-        self.sampling_eps = sampling_eps
-        self.classifier_free_guidance = classifier_free_guidance
-        self.cfg = classifier_free_guidance
-        self.diffusion_steps = diffusion_steps
-
-        # Resolve mask token
-        self.mask_id = (
-            getattr(tokenizer, "mask_token_id", None)
-            or getattr(model.config, "mask_token_id", None)
-            or DREAM_MASK_TOKEN_ID_DEFAULT
-        )
-        self.tokenizer.mask_token_id = self.mask_id
-
-    @property
-    def batch_size(self) -> int:
-        return self.batch_size_per_gpu
-
-    @property
-    def device(self) -> torch.device:
-        return self._device
-
-    @property
-    def rank(self) -> int:
-        return self._rank
-
-    @property
-    def world_size(self) -> int:
-        return self._world_size
-
-    def _encode_pair(self, context: str, continuation: str) -> Tuple[List[int], List[int]]:
-        """Encode context and continuation with Dream BOS/EOS conventions."""
-        if self.add_bos_token:
-            bos = self.tokenizer.bos_token or "<|beginoftext|>"
-            context = bos + context
-
-        n_spaces = len(context) - len(context.rstrip())
-        if n_spaces > 0:
-            continuation = context[-n_spaces:] + continuation
-            context = context[:-n_spaces]
-
-        eos_id = self.tokenizer.eos_token_id or DREAM_EOS_TOKEN_ID_DEFAULT
-        whole_enc = self.tokenizer.encode(context + continuation) + [eos_id]
-        context_enc = self.tokenizer.encode(context)
-
-        context_enc_len = len(context_enc)
-        continuation_enc = whole_enc[context_enc_len:]
-
-        # Truncate on left if length exceeds max_length
-        cutoff_length = max(len(whole_enc) - self.max_length, 0)
-        if cutoff_length > 0:
-            context_remain = context_enc_len - cutoff_length
-            if context_remain > 0:
-                context_enc = context_enc[-context_remain:]
-            else:
-                context_enc = []
-                continuation_enc = whole_enc[-self.max_length:]
-
-        return context_enc, continuation_enc
-
-    def _forward_process(self, batch: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Continuous-time forward noising process for Dream.
-        Samples noise level t in [0, 1] linearly and unmasks BOS (pos 0) and EOS (pos -1).
-        """
-        b, l = batch.shape
-        u0 = torch.rand(1, device=batch.device, dtype=torch.float32)
-        indices = torch.arange(b, device=batch.device).float()
-        t = (u0 + indices / b) % 1
-
-        p_mask = (1.0 - self.sampling_eps) * t + self.sampling_eps
-        p_mask = p_mask[:, None].repeat(1, l)
-
-        mask_indices = torch.rand((b, l), device=batch.device) < p_mask
-        # Dream rule: always unmask BOS (pos 0) and EOS (pos -1)
-        mask_indices[:, 0] = False
-        mask_indices[:, -1] = False
-
-        noisy_batch = torch.where(mask_indices, self.mask_id, batch)
-        return noisy_batch, p_mask
-
-    @torch.no_grad()
-    def get_logits(self, batch: torch.Tensor, prompt_index: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """
-        Model forward pass with Dream's crucial offset-by-1 logit shift:
-        logits = torch.cat([logits[:, :1], logits[:, :-1]], dim=1)
-        """
-        if self.classifier_free_guidance > 1.0 and prompt_index is not None:
-            prompt_idx = prompt_index.unsqueeze(0).repeat(batch.shape[0], 1)
-            un_batch = batch.clone()
-            un_batch[prompt_idx] = self.mask_id
-            batch = torch.cat([batch, un_batch])
-
-        inp = batch
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            out = self.model(inp)
-            logits = out.logits if hasattr(out, "logits") else out
-            # Dream alignment: shift logits so index t corresponds to target token t
-            logits = torch.cat([logits[:, :1], logits[:, :-1]], dim=1)
-
-        if self.classifier_free_guidance > 1.0 and prompt_index is not None:
-            logits, un_logits = torch.chunk(logits, 2, dim=0)
-            logits = un_logits + self.cfg * (logits - un_logits)
-
-        return logits[:, :batch.shape[1]]
-
-    @torch.no_grad()
-    def _eval_target_nll_mc(self, prefix: torch.Tensor, target: torch.Tensor) -> float:
-        """
-        Compute Monte Carlo diffusion NLL of continuation given prefix.
-        Uses ftb (forward-to-back): noises only continuation tokens, prefix is conditioned cleanly.
-        """
-        if prefix is None or len(prefix) == 0:
-            seq = target[None, :]
-        else:
-            seq = torch.cat([prefix, target])[None, :]
-
-        seq = seq.repeat((self.batch_size, 1)).to(self.device)
-        prefix_len = len(prefix) if prefix is not None else 0
-
-        if self.log_type == "ftb":
-            prompt_index = torch.arange(seq.shape[1], device=self.device) < prefix_len
-        else:
-            prompt_index = torch.arange(seq.shape[1], device=self.device) >= prefix_len
-
-        loss_acc = []
-        num_iter = max(self.mc_num // self.batch_size, 1)
-
-        for _ in range(num_iter):
-            perturbed_seq = seq.clone()
-            perturbed_seq_, p_mask = self._forward_process(seq)
-
-            target_len = len(target)
-            if self.log_type == "ftb":
-                perturbed_seq[:, -target_len:] = perturbed_seq_[:, -target_len:]
-            elif self.log_type == "btf":
-                perturbed_seq[:, :prefix_len] = perturbed_seq_[:, :prefix_len]
-            elif self.log_type == "union":
-                perturbed_seq = perturbed_seq_
-            else:
-                raise NotImplementedError(self.log_type)
-
-            mask_indices = perturbed_seq == self.mask_id
-            logits = self.get_logits(perturbed_seq, prompt_index)
-
-            if mask_indices.any():
-                loss = F.cross_entropy(
-                    logits[mask_indices], seq[mask_indices], reduction="none"
-                ) / p_mask[mask_indices]
-                loss_val = (loss.sum() / self.batch_size).item()
-            else:
-                loss_val = 0.0
-
-            loss_acc.append(loss_val)
-
-        return sum(loss_acc) / len(loss_acc) if loss_acc else 0.0
-
-    def loglikelihood(self, requests: List[Instance]) -> List[Tuple[float, bool]]:
-        """lm-eval interface for multiple-choice / log-likelihood benchmarks."""
-        def _tok(e):
-            pfx, tgt = self._encode_pair(e["prefix"], e["target"])
-            return {
-                "prefix": pfx,
-                "target": tgt,
-            }
-
-        ds_list = [{"prefix": req.args[0], "target": req.args[1]} for req in requests]
-        ds = Dataset.from_list(ds_list).map(_tok).with_format("torch")
-
-        out = []
-        with torch.no_grad():
-            for elem in tqdm(ds, desc="[Dream] log-likelihood", leave=False):
-                pfx = elem["prefix"]
-                tgt = elem["target"]
-                if not isinstance(pfx, torch.Tensor):
-                    pfx = torch.tensor(pfx, dtype=torch.long)
-                if not isinstance(tgt, torch.Tensor):
-                    tgt = torch.tensor(tgt, dtype=torch.long)
-
-                if self.nll_type == "mc":
-                    ll = -self._eval_target_nll_mc(pfx, tgt)
-                    if self.log_type == "union":
-                        ll = ll / (len(tgt) + len(pfx))
-                else:
-                    raise NotImplementedError(f"nll_type {self.nll_type} not implemented.")
-
-                out.append((float(ll), False))
-
-        torch.cuda.empty_cache()
-        return out
-
-    def loglikelihood_rolling(self, requests: List[Instance]) -> List[float]:
-        raise NotImplementedError("loglikelihood_rolling not supported for discrete diffusion.")
-
-    def generate_until(self, requests: List[Instance], disable_tqdm: bool = False) -> List[str]:
-        raise NotImplementedError("generate_until not supported for pruning comparison; use multiple-choice tasks.")
-
-
-def _wrap_dream_for_lm_eval(
-    model: nn.Module,
-    tokenizer: AutoTokenizer,
-    batch_size: int,
-    mc_num: int,
-    device: str,
-) -> DreamLM:
-    """Wrap an in-memory pruned model into DreamLM without reloading from disk."""
-    return DreamLM(
-        model=model,
-        tokenizer=tokenizer,
-        batch_size=batch_size,
-        mc_num=mc_num,
-        device=device,
-        add_bos_token=True,
-    )
-
-
-# ======================================================================== #
-#  Dream Perplexity Evaluation (Continuous Diffusion ELBO)                 #
-# ======================================================================== #
-
-def evaluate_perplexity_dream(
-    model: nn.Module,
-    tokenizer: AutoTokenizer,
-    dataset: str = "wikitext2",
-    seq_len: int = 512,
-    device: str = "cuda",
-    mc_num: int = 16,
-    mc_batch_size: int = 4,
-    sampling_eps: float = 1e-3,
-) -> float:
-    """
-    Compute continuous-time diffusion perplexity for Dream on wikitext2 or c4.
-    Properly accounts for Dream's logit shift, BOS/EOS unmasking, and continuous noise schedule.
-    """
-    loader_map = {
-        "wikitext2": _load_wikitext2,
-        "c4":        _load_c4,
-    }
-    if dataset not in loader_map:
-        raise ValueError(f"Dataset must be one of {list(loader_map)}")
-
-    mask_id = getattr(tokenizer, "mask_token_id", None) or DREAM_MASK_TOKEN_ID_DEFAULT
-    bos_id  = getattr(tokenizer, "bos_token_id", None)  or DREAM_BOS_TOKEN_ID_DEFAULT
-    eos_id  = getattr(tokenizer, "eos_token_id", None)  or DREAM_EOS_TOKEN_ID_DEFAULT
-
-    logger.info(f"Computing Dream diffusion perplexity on {dataset} (seq_len={seq_len}, mc_num={mc_num}) ...")
-    _, testenc = loader_map[dataset](num_samples=0, seq_len=seq_len, tokenizer=tokenizer, seed=42)
-    test_ids = testenc.input_ids if hasattr(testenc, "input_ids") else testenc
-    if isinstance(test_ids, dict):
-        test_ids = test_ids["input_ids"]
-
-    # Content length inside each chunk (leaving 2 tokens for BOS and EOS)
-    content_len = seq_len - 2
-    nsamples = test_ids.numel() // content_len
-    if nsamples == 0:
-        return float("nan")
-
-    # Limit samples for speed during comparison (max 32 chunks)
-    max_eval_samples = min(nsamples, 32)
-    model.eval()
-    total_nll = 0.0
-    total_samples = 0
-
-    with torch.no_grad():
-        for i in tqdm(range(max_eval_samples), desc=f"PPL/{dataset}", leave=False):
-            chunk = test_ids[:, i * content_len : (i + 1) * content_len].to(device)
-            # Prepend BOS and append EOS
-            seq = torch.cat([
-                torch.tensor([[bos_id]], device=device),
-                chunk,
-                torch.tensor([[eos_id]], device=device),
-            ], dim=1)  # shape (1, seq_len)
-
-            L = seq.shape[1]
-            mc_nll_sum = 0.0
-            num_batches = max(1, mc_num // mc_batch_size)
-
-            for _ in range(num_batches):
-                batch = seq.repeat(mc_batch_size, 1)  # (B, L)
-                b = mc_batch_size
-
-                u0 = torch.rand(1, device=device, dtype=torch.float32)
-                indices = torch.arange(b, device=device).float()
-                t = (u0 + indices / b) % 1
-                p_mask = (1.0 - sampling_eps) * t + sampling_eps
-                p_mask = p_mask[:, None].repeat(1, L)
-
-                mask_indices = torch.rand((b, L), device=device) < p_mask
-                mask_indices[:, 0] = False
-                mask_indices[:, -1] = False
-
-                noisy_batch = torch.where(mask_indices, mask_id, batch)
-
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                    out = model(noisy_batch)
-                    logits = out.logits if hasattr(out, "logits") else out
-                    logits = torch.cat([logits[:, :1], logits[:, :-1]], dim=1)
-
-                if mask_indices.any():
-                    ce_loss = F.cross_entropy(
-                        logits[mask_indices], batch[mask_indices], reduction="none"
-                    ) / p_mask[mask_indices]
-                    # Average per content token across batch
-                    batch_nll = ce_loss.sum().item() / (b * content_len)
-                else:
-                    batch_nll = 0.0
-
-                mc_nll_sum += batch_nll
-
-            avg_sample_nll = mc_nll_sum / num_batches
-            total_nll += avg_sample_nll
-            total_samples += 1
-
-    mean_nll = total_nll / total_samples if total_samples > 0 else float("nan")
-    ppl = math.exp(mean_nll) if not math.isnan(mean_nll) else float("nan")
-    logger.info(f"Perplexity [{dataset}]: {ppl:.2f} (mean NLL={mean_nll:.4f})")
-    return ppl
+from diffusion_eval_and_vis.eval_dream import (  # noqa: F401  (Dream evaluation lives in its own module)
+    DREAM_MASK_TOKEN_ID_DEFAULT,
+    DREAM_BOS_TOKEN_ID_DEFAULT,
+    DREAM_EOS_TOKEN_ID_DEFAULT,
+    DreamLM,
+    _wrap_dream_for_lm_eval,
+    evaluate_perplexity_dream,
+    load_dream_model_and_tokenizer,
+)
 
 
 # ======================================================================== #
 #  Pruning Strategy Registry                                               #
 # ======================================================================== #
-
-def _make_strategies(total_timesteps: int = 1000) -> List[Dict]:
-    """Return all temporal score aggregation strategies."""
-    strategies = [
-        {"name": "sum", "method": "sum", "kwargs": {}},
-        {"name": "mean", "method": "mean", "kwargs": {}},
-        {"name": "log_decay_a0_1", "method": "log_decay", "kwargs": {"alpha_min": 0.0, "alpha_max": 1.0}},
-        {"name": "log_decay_a1_0", "method": "log_decay", "kwargs": {"alpha_min": 1.0, "alpha_max": 0.0}},
-        {"name": "log_decay_reversed", "method": "sum", "kwargs": {}, "_custom": "log_reversed"},
-        {"name": "sqrt_decay", "method": "sum", "kwargs": {}, "_custom": "sqrt_decay"},
-        {"name": "linear_ramp", "method": "sum", "kwargs": {}, "_custom": "linear_ramp"},
-        {"name": "inv_linear", "method": "sum", "kwargs": {}, "_custom": "inv_linear"},
-        {"name": "inv_quadratic", "method": "sum", "kwargs": {}, "_custom": "inv_quadratic"},
-        {"name": "exp_decay", "method": "sum", "kwargs": {}, "_custom": "exp_decay"},
-        {"name": "cosine_decay", "method": "sum", "kwargs": {}, "_custom": "cosine_decay"},
-        {"name": "gaussian_bandpass", "method": "sum", "kwargs": {}, "_custom": "gaussian_bandpass"},
-        {"name": "triangular_window", "method": "sum", "kwargs": {}, "_custom": "triangular_window"},
-        {"name": "mask_entropy", "method": "sum", "kwargs": {}, "_custom": "mask_entropy"},
-        {"name": "snr_weighted", "method": "sum", "kwargs": {}, "_custom": "snr_weighted"},
-        {"name": "max_pooling", "method": "sum", "kwargs": {}, "_custom": "max_pooling"},
-        {"name": "softmax_weighted", "method": "sum", "kwargs": {}, "_custom": "softmax_weighted"},
-        {"name": "topk_mean_25", "method": "sum", "kwargs": {}, "_custom": "topk_mean_25"},
-        {"name": "mean_plus_1p0std", "method": "sum", "kwargs": {}, "_custom": "mean_var", "_mv_lambda": 1.0, "_mv_mode": "add"},
-        {"name": "mean_minus_0p5std", "method": "sum", "kwargs": {}, "_custom": "mean_var", "_mv_lambda": 0.5, "_mv_mode": "subtract"},
-        {"name": "inv_linear_mean_plus_1p0std", "method": "sum", "kwargs": {}, "_custom": "mean_var", "_mv_lambda": 1.0, "_mv_mode": "add", "_mv_weight_tag": "inv_linear"},
-        {"name": "inv_linear_mean_minus_0p5std", "method": "sum", "kwargs": {}, "_custom": "mean_var", "_mv_lambda": 0.5, "_mv_mode": "subtract", "_mv_weight_tag": "inv_linear"},
-        {"name": "robust_rank_q90_l025", "method": "sum", "kwargs": {}, "_custom": "robust_rank_risk", "_robust_q": 0.90, "_robust_lambda": 0.25},
-        {"name": "robust_rank_q80_l050", "method": "sum", "kwargs": {}, "_custom": "robust_rank_risk", "_robust_q": 0.80, "_robust_lambda": 0.50},
-    ]
-    return strategies
-
 
 def _build_custom_weights(tag: str, timesteps: List[int], total_timesteps: int = 1000) -> Dict[int, float]:
     """Compute normalized scalar weights w(t) for each calibration timestep."""
@@ -636,8 +205,6 @@ def _aggregate_mean_variance(
     raw_scores: Dict[str, Dict[int, torch.Tensor]],
     lam: float = 1.0,
     mode: str = "add",
-    weight_tag: Optional[str] = None,
-    total_timesteps: int = 1000,
 ) -> Dict[str, torch.Tensor]:
     """Aggregate per-timestep scores with mean +/- lambda * std."""
     agg: Dict[str, torch.Tensor] = {}
@@ -647,16 +214,8 @@ def _aggregate_mean_variance(
         sorted_ts = sorted(t_dict.keys())
         stacked = torch.stack([t_dict[t].float() for t in sorted_ts], dim=0)
 
-        if weight_tag is not None:
-            w_dict = _build_custom_weights(weight_tag, sorted_ts, total_timesteps)
-            weights = torch.tensor([w_dict[t] for t in sorted_ts], dtype=torch.float32)
-            weights = weights.view(-1, *([1] * (stacked.dim() - 1)))
-            mean = (stacked * weights).sum(dim=0)
-            variance = (weights * (stacked - mean.unsqueeze(0)) ** 2).sum(dim=0)
-            std = torch.sqrt(torch.clamp(variance, min=1e-12))
-        else:
-            mean = stacked.mean(dim=0)
-            std = stacked.std(dim=0, unbiased=True)
+        mean = stacked.mean(dim=0)
+        std = stacked.std(dim=0, unbiased=True)
 
         if mode == "add":
             agg[layer_name] = torch.clamp(mean + lam * std, min=0.0)
@@ -687,25 +246,6 @@ def _aggregate_custom_non_linear(
     return agg
 
 
-def _aggregate_robust_rank_risk(
-    raw_scores: Dict[str, Dict[int, torch.Tensor]],
-    q: float = 0.90,
-    lam: float = 0.25,
-) -> Dict[str, torch.Tensor]:
-    """Robust Fisher aggregation across timesteps."""
-    agg: Dict[str, torch.Tensor] = {}
-    for layer_name, t_dict in raw_scores.items():
-        if not t_dict:
-            continue
-        sorted_ts = sorted(t_dict.keys())
-        stacked = torch.stack([t_dict[t].float() for t in sorted_ts], dim=0)
-        mean_score = stacked.mean(dim=0)
-        k = max(1, int(math.ceil(stacked.shape[0] * (1.0 - q))))
-        risk_score = torch.topk(stacked, k=k, dim=0, largest=True).values.mean(dim=0)
-        agg[layer_name] = (1.0 - lam) * mean_score + lam * risk_score
-    return agg
-
-
 def _aggregate_store(
     store: PruningScoreStore,
     strategy: Dict,
@@ -719,19 +259,10 @@ def _aggregate_store(
             store._raw,
             lam=strategy.get("_mv_lambda", 1.0),
             mode=strategy.get("_mv_mode", "add"),
-            weight_tag=strategy.get("_mv_weight_tag", None),
-            total_timesteps=total_timesteps,
         )
 
     if custom_tag in ("max_pooling", "softmax_weighted", "topk_mean_25"):
         return _aggregate_custom_non_linear(store._raw, custom_tag)
-
-    if custom_tag == "robust_rank_risk":
-        return _aggregate_robust_rank_risk(
-            store._raw,
-            q=strategy.get("_robust_q", 0.90),
-            lam=strategy.get("_robust_lambda", 0.25),
-        )
 
     if custom_tag is not None:
         timesteps = sorted(next(iter(store._raw.values())).keys())
@@ -746,20 +277,6 @@ def _aggregate_store(
 # ======================================================================== #
 #  Coupled & Global Pruning Logic                                          #
 # ======================================================================== #
-
-def _zero_rows(module: nn.Module, keep_mask: torch.Tensor) -> None:
-    prune_mask = ~keep_mask
-    with torch.no_grad():
-        module.weight[prune_mask, :] = 0.0
-        if getattr(module, "bias", None) is not None:
-            module.bias[prune_mask] = 0.0
-
-
-def _zero_cols(module: nn.Module, keep_mask: torch.Tensor) -> None:
-    prune_mask = ~keep_mask
-    with torch.no_grad():
-        module.weight[:, prune_mask] = 0.0
-
 
 def _apply_coupled_structured_pruning(
     model: nn.Module,
@@ -814,11 +331,11 @@ def _apply_coupled_structured_pruning(
                 mask_1d[top_idx] = True
 
                 for u_n, u_m in up_layers:
-                    _zero_rows(u_m, mask_1d)
+                    zero_rows(u_m, mask_1d)
                     processed.add(u_n)
                     resolved_sparsities[u_n] = target_sparsity
                 for d_n, d_m in down_layers:
-                    _zero_cols(d_m, mask_1d)
+                    zero_cols(d_m, mask_1d)
                     processed.add(d_n)
                     resolved_sparsities[d_n] = target_sparsity
 
@@ -887,19 +404,19 @@ def _apply_coupled_structured_pruning(
                         kv_mask = kv_head_keep.repeat_interleave(head_dim)
 
                         for q_n, q_m in q_layers:
-                            _zero_rows(q_m, q_o_mask)
+                            zero_rows(q_m, q_o_mask)
                             processed.add(q_n)
                             resolved_sparsities[q_n] = target_sparsity
                         for k_n, k_m in k_layers:
-                            _zero_rows(k_m, kv_mask)
+                            zero_rows(k_m, kv_mask)
                             processed.add(k_n)
                             resolved_sparsities[k_n] = target_sparsity
                         for v_n, v_m in v_layers:
-                            _zero_rows(v_m, kv_mask)
+                            zero_rows(v_m, kv_mask)
                             processed.add(v_n)
                             resolved_sparsities[v_n] = target_sparsity
                         for o_n, o_m in o_layers:
-                            _zero_cols(o_m, q_o_mask)
+                            zero_cols(o_m, q_o_mask)
                             processed.add(o_n)
                             resolved_sparsities[o_n] = target_sparsity
 
@@ -912,19 +429,19 @@ def _apply_coupled_structured_pruning(
                         mask_1d[top_idx] = True
 
                         for q_n, q_m in q_layers:
-                            _zero_rows(q_m, mask_1d)
+                            zero_rows(q_m, mask_1d)
                             processed.add(q_n)
                             resolved_sparsities[q_n] = target_sparsity
                         for k_n, k_m in k_layers:
-                            _zero_rows(k_m, mask_1d[:k_m.weight.shape[0]])
+                            zero_rows(k_m, mask_1d[:k_m.weight.shape[0]])
                             processed.add(k_n)
                             resolved_sparsities[k_n] = target_sparsity
                         for v_n, v_m in v_layers:
-                            _zero_rows(v_m, mask_1d[:v_m.weight.shape[0]])
+                            zero_rows(v_m, mask_1d[:v_m.weight.shape[0]])
                             processed.add(v_n)
                             resolved_sparsities[v_n] = target_sparsity
                         for o_n, o_m in o_layers:
-                            _zero_cols(o_m, mask_1d)
+                            zero_cols(o_m, mask_1d)
                             processed.add(o_n)
                             resolved_sparsities[o_n] = target_sparsity
 
@@ -939,7 +456,7 @@ def _apply_coupled_structured_pruning(
             top_idx = torch.topk(sc_1d, k=keep_count, largest=True).indices
             mask = torch.zeros(n_units, dtype=torch.bool, device=sc.device)
             mask[top_idx] = True
-            _zero_rows(module, mask)
+            zero_rows(module, mask)
             resolved_sparsities[name] = target_sparsity
 
     return resolved_sparsities
@@ -1131,10 +648,10 @@ def _apply_global_sparsity_pruning(
 
         if gtype == "mlp":
             for u_n, u_m in rec["up_layers"]:
-                _zero_rows(u_m, keep_mask)
+                zero_rows(u_m, keep_mask)
                 resolved_sparsities[u_n] = frac_pruned
             for d_n, d_m in rec["down_layers"]:
-                _zero_cols(d_m, keep_mask)
+                zero_cols(d_m, keep_mask)
                 resolved_sparsities[d_n] = frac_pruned
 
         elif gtype == "head":
@@ -1146,34 +663,34 @@ def _apply_global_sparsity_pruning(
             kv_mask = kv_head_keep.repeat_interleave(head_dim)
 
             for q_n, q_m in rec["q_layers"]:
-                _zero_rows(q_m, q_o_mask)
+                zero_rows(q_m, q_o_mask)
                 resolved_sparsities[q_n] = frac_pruned
             for k_n, k_m in rec["k_layers"]:
-                _zero_rows(k_m, kv_mask)
+                zero_rows(k_m, kv_mask)
                 resolved_sparsities[k_n] = frac_pruned
             for v_n, v_m in rec["v_layers"]:
-                _zero_rows(v_m, kv_mask)
+                zero_rows(v_m, kv_mask)
                 resolved_sparsities[v_n] = frac_pruned
             for o_n, o_m in rec["o_layers"]:
-                _zero_cols(o_m, q_o_mask)
+                zero_cols(o_m, q_o_mask)
                 resolved_sparsities[o_n] = frac_pruned
 
         elif gtype == "channel":
             for q_n, q_m in rec["q_layers"]:
-                _zero_rows(q_m, keep_mask)
+                zero_rows(q_m, keep_mask)
                 resolved_sparsities[q_n] = frac_pruned
             for k_n, k_m in rec["k_layers"]:
-                _zero_rows(k_m, keep_mask[:k_m.weight.shape[0]])
+                zero_rows(k_m, keep_mask[:k_m.weight.shape[0]])
                 resolved_sparsities[k_n] = frac_pruned
             for v_n, v_m in rec["v_layers"]:
-                _zero_rows(v_m, keep_mask[:v_m.weight.shape[0]])
+                zero_rows(v_m, keep_mask[:v_m.weight.shape[0]])
                 resolved_sparsities[v_n] = frac_pruned
             for o_n, o_m in rec["o_layers"]:
-                _zero_cols(o_m, keep_mask)
+                zero_cols(o_m, keep_mask)
                 resolved_sparsities[o_n] = frac_pruned
 
         elif gtype == "individual":
-            _zero_rows(rec["module"], keep_mask)
+            zero_rows(rec["module"], keep_mask)
             resolved_sparsities[rec["layer_name"]] = frac_pruned
 
     return resolved_sparsities
@@ -1224,27 +741,6 @@ def _get_prunable_layers(
         else:
             prunable.append((name, module))
     return prunable
-
-
-def _measure_sparsity(model: nn.Module) -> float:
-    """Measure total fractional sparsity (exact zero weights / total weights)."""
-    total_zeros = 0
-    total_elements = 0
-    for module in model.modules():
-        if isinstance(module, nn.Linear):
-            total_zeros += int((module.weight == 0).sum().item())
-            total_elements += module.weight.numel()
-    return float(total_zeros / total_elements) if total_elements > 0 else 0.0
-
-
-def _clone_raw_store(store: PruningScoreStore) -> PruningScoreStore:
-    new_store = PruningScoreStore()
-    new_store._raw = defaultdict(dict, {
-        ln: dict(ts_dict) for ln, ts_dict in store._raw.items()
-    })
-    new_store._timesteps = list(store._timesteps)
-    new_store._layer_order = list(store._layer_order)
-    return new_store
 
 
 def _print_summary(results: Dict[str, Any], eval_datasets: List[str], lm_tasks: List[str]) -> None:
@@ -1334,9 +830,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--scores_pkl", default=None,
                    help="Optional path to pre-computed PruningScoreStore (.pkl) to bypass score computation.")
     p.add_argument("--sparsity", type=float, default=0.3,
-                   help="Per-layer target sparsity.")
+                   help="Default per-layer target pruning ratio (fraction of neurons to prune per layer).")
     p.add_argument("--global_sparsity", type=float, default=None,
-                   help="Global score threshold target sparsity across the entire model.")
+                   help="When set, compute scores across ALL layers jointly and remove the bottom X%% "
+                        "globally (e.g. --global_sparsity 0.3 removes the least-important 30%% of "
+                        "structured units across the whole model). Overrides --sparsity for the "
+                        "threshold calculation while still respecting coupled MLP/Attention pruning.")
     p.add_argument("--total_timesteps", type=int, default=1000,
                    help="Total diffusion timesteps T for weight schedules.")
     p.add_argument("--eval_datasets", nargs="+", default=["wikitext2", "c4"],
@@ -1358,15 +857,15 @@ def parse_args() -> argparse.Namespace:
                    help="Substring patterns of layer names to prune (empty = prune all prunable linear layers).")
     p.add_argument("--layers_to_skip", nargs="*", default=[],
                    help="Substring patterns of layer names to skip.")
-    p.add_argument("--mc_num", type=int, default=32,
-                   help="Monte Carlo masking iterations for Dream MC evaluation.")
+    p.add_argument("--mc_num", type=int, default=128,
+                   help="Monte Carlo masking iterations for Dream MC evaluation (standard setting: mc_num 128, batch 32).")
     p.add_argument("--lm_eval_steps", type=int, default=None,
                    help="Compatibility argument for diffusion steps.")
     p.add_argument("--mc_batch_size", type=int, default=32,
                    help="Batch size for MC evaluation (must divide mc_num).")
     p.add_argument("--lm_eval_tasks", nargs="+",
-                   default=["arc_easy", "winogrande", "piqa", "arc_challenge"],
-                   help="lm-eval multiple-choice tasks to evaluate.")
+                   default=["arc_easy", "winogrande", "piqa", "arc_challenge", "hellaswag", "boolq", "gsm8k"],
+                   help="lm-eval tasks to evaluate.")
     p.add_argument("--lm_eval_limit", type=lambda x: None if x.lower() == "none" else int(x), default=100,
                    help="Max samples per lm-eval task (None = full evaluation).")
     p.add_argument("--add_bos_token", action="store_true", default=True,
@@ -1411,18 +910,28 @@ def main() -> None:
                     mc_num=args.mc_num,
                     device=args.device,
                 )
-                task_res = _lm_eval_lib.simple_evaluate(
-                    model=lm,
-                    tasks=args.lm_eval_tasks,
-                    num_fewshot=0,
-                    limit=args.lm_eval_limit,
-                    log_samples=False,
+                task_res = evaluate_tasks(      # gsm8k: built-in 5 shots, every other task zero-shot
+                    lm, args.lm_eval_tasks, limit=args.lm_eval_limit, simple_evaluate=_lm_eval_lib.simple_evaluate,
                 )
-                if task_res is not None:
-                    for task, res_dict in task_res.get("results", {}).items():
-                        acc = res_dict.get("acc,none", res_dict.get("acc", float("nan")))
-                        metrics[f"acc_{task}"] = acc
-                        logger.info(f"    {task}: acc={acc:.4f}")
+                for task, res_dict in task_res.get("results", {}).items():
+                    acc = None
+                    for k in (
+                        "acc,none",
+                        "acc",
+                        "exact_match,strict-match",
+                        "exact_match,flexible-extract",
+                        "exact_match,none",
+                        "exact_match",
+                        "acc_norm,none",
+                        "acc_norm",
+                    ):
+                        if k in res_dict:
+                            acc = res_dict[k]
+                            break
+                    if acc is None:
+                        acc = float("nan")
+                    metrics[f"acc_{task}"] = acc
+                    logger.info(f"    {task}: acc/em={acc:.4f}")
             except Exception as exc:
                 logger.warning(f"  lm-eval task evaluation error: {exc}")
 
@@ -1435,8 +944,8 @@ def main() -> None:
                     dataset=ds,
                     seq_len=args.eval_seq_len,
                     device=args.device,
-                    mc_num=min(args.mc_num, 32),
-                    mc_batch_size=min(args.mc_batch_size, 4),
+                    mc_num=args.mc_num,
+                    mc_batch_size=args.mc_batch_size,
                 )
                 metrics[f"perplexity_{ds}"] = ppl
             except Exception as exc:
@@ -1531,7 +1040,7 @@ def main() -> None:
                 pass
 
     # 6. Build Strategies & Run Iterations
-    all_strategies = _make_strategies(total_timesteps=args.total_timesteps)
+    all_strategies = make_strategies(total_timesteps=args.total_timesteps)
     if args.strategies:
         selected_names = set(args.strategies)
         all_strategies = [s for s in all_strategies if s["name"] in selected_names]
@@ -1548,13 +1057,17 @@ def main() -> None:
 
         # A. Aggregate scores
         t0_agg = time.time()
-        temp_store = _clone_raw_store(master_store)
+        temp_store = clone_raw_store(master_store)
         aggregated_scores = _aggregate_store(temp_store, strategy, total_timesteps=args.total_timesteps)
         agg_time = time.time() - t0_agg
 
         # B. Apply Pruning
         t0_prune = time.time()
         if args.global_sparsity is not None:
+            logger.info(
+                f"    [global_sparsity={args.global_sparsity:.1%}] "
+                "Computing single threshold across all layers …"
+            )
             resolved_sp = _apply_global_sparsity_pruning(
                 model=model,
                 scores=aggregated_scores,
@@ -1573,7 +1086,7 @@ def main() -> None:
                 attn_coupling_mode=args.attn_coupling_mode,
             )
         prune_time = time.time() - t0_prune
-        actual_sparsity = _measure_sparsity(model)
+        actual_sparsity = measure_sparsity(model)
         logger.info(f"    Pruned. Actual global sparsity: {actual_sparsity * 100:.2f}% ({len(resolved_sp)} layers)")
 
         # C. Evaluate

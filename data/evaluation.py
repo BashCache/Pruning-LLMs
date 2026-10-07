@@ -1,13 +1,17 @@
 # data/evaluation.py
 
 import logging
-import torch
 import math
 from typing import Dict, Any
+
+import torch
+import lm_eval
+from lm_eval.models.huggingface import HFLM
+
+from diffusion_eval_and_vis.lm_eval_utils import evaluate_tasks
 from data.calibration import _load_wikitext2, _load_c4
 
 logger = logging.getLogger(__name__)
-
 
 class Evaluator:
     """
@@ -20,8 +24,8 @@ class Evaluator:
         self.config    = config
         self.device    = config.device
 
-    # ------------------------------------------------------------------ #
     def evaluate_all(self) -> Dict[str, Any]:
+
         results = {}
 
         for dataset_name in self.config.eval.datasets:
@@ -36,7 +40,6 @@ class Evaluator:
         return results
 
     def _is_diffusion_model(self) -> bool:
-        """Check if the model is a discrete diffusion LM (LLaDA) or a standard AR model."""
         if hasattr(self.config, "is_diffusion") and self.config.is_diffusion is not None:
             return bool(self.config.is_diffusion)
 
@@ -102,8 +105,8 @@ class Evaluator:
                 or 126336
             )
 
-            mc_num = getattr(self.config.eval, "mc_num", 16) if hasattr(self.config, "eval") else 16
-            mc_batch_size = getattr(self.config.eval, "mc_batch_size", 4) if hasattr(self.config, "eval") else 4
+            mc_num = getattr(self.config.eval, "mc_num", 128) if hasattr(self.config, "eval") else 128
+            mc_batch_size = getattr(self.config.eval, "mc_batch_size", 32) if hasattr(self.config, "eval") else 32
 
             self.model.eval()
             total_nll = 0.0
@@ -124,7 +127,7 @@ class Evaluator:
                         rand_matrix = torch.rand(mc_batch_size, L, device=self.device)
                         sorted_rand, _ = torch.sort(rand_matrix, dim=-1)
                         cutoff = sorted_rand.gather(-1, (k - 1).unsqueeze(-1))  # (B, 1)
-                        is_mask = rand_matrix <= cutoff  # (B, L) bool
+                        is_mask = rand_matrix <= cutoff  # (B, L) 
 
                         noisy = torch.where(is_mask, mask_id, batch_seq)
                         out = self.model(noisy)
@@ -179,36 +182,41 @@ class Evaluator:
 
     def _lm_eval(self) -> Dict[str, float]:
         """
-        Run downstream tasks via lm-evaluation-harness (if installed).
+        Run downstream tasks via lm-evaluation-harness.
         Returns accuracy per task.
         """
-        try:
-            import lm_eval
-        except ImportError:
-            logger.warning("lm_eval not installed – skipping task evaluation.")
-            return {}
-
         results = {}
         try:
             if self._is_diffusion_model():
                 model_args = f"model_path={getattr(self.config, 'model_name_or_path', '')},device={self.device}"
-                task_results = lm_eval.simple_evaluate(
-                    model="llada_diffusion",
-                    model_args=model_args,
-                    tasks=self.config.eval.tasks,
-                    num_fewshot=0,
+                task_results = evaluate_tasks(      # gsm8k: built-in 5 shots, every other task zero-shot
+                    "llada_diffusion", self.config.eval.tasks, model_args=model_args,
+                    limit=getattr(self.config.eval, "limit", None), simple_evaluate=lm_eval.simple_evaluate,
                 )
             else:
-                from lm_eval.models.huggingface import HFLM
                 lm = HFLM(pretrained=self.model, tokenizer=self.tokenizer)
 
-                task_results = lm_eval.simple_evaluate(
-                    model=lm,
-                    tasks=self.config.eval.tasks,
-                    num_fewshot=0,
+                task_results = evaluate_tasks(
+                    lm, self.config.eval.tasks, limit=getattr(self.config.eval, "limit", None),
+                    simple_evaluate=lm_eval.simple_evaluate,
                 )
             for task, metrics in task_results.get("results", {}).items():
-                acc = metrics.get("acc,none", metrics.get("acc", float("nan")))
+                acc = None
+                for k in (
+                    "acc,none",
+                    "acc",
+                    "exact_match,strict-match",
+                    "exact_match,flexible-extract",
+                    "exact_match,none",
+                    "exact_match",
+                    "acc_norm,none",
+                    "acc_norm",
+                ):
+                    if k in metrics:
+                        acc = metrics[k]
+                        break
+                if acc is None:
+                    acc = float("nan")
                 results[f"acc_{task}"] = acc
                 logger.info(f"  Accuracy on {task}: {acc:.3f}")
         except Exception as e:

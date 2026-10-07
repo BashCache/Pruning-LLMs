@@ -50,6 +50,7 @@ from config.base_config import PruningConfig, SparsityScope, SparsityType
 from core.base_pruner import BasePruner
 from core.registry import registry
 from data.diffusion_calibration import (
+    diffusion_loss,
     get_diffusion_calibration_loader,
     get_mask_token_id,
     get_timestep_schedule,
@@ -58,10 +59,8 @@ from data.diffusion_calibration import (
 )
 from metrics.diffusion_pruning_score_store import PruningScoreStore
 from methods.kfac_obd_diffusion import (
-    _llada_loss,
     _kfac_obd_row_scores,
     _kfac_obd_col_scores,
-    _kfac_obd_2d_scores,
     UP_PROJ_KEYWORDS,
     DOWN_PROJ_KEYWORDS,
     ATTN_Q_KEYWORDS,
@@ -246,42 +245,16 @@ class KFACOBSDiffusionPruner(BasePruner):
         self._inv_cache         : Dict[str, Dict[str, torch.Tensor]]                      = {}
         self.score_store        : PruningScoreStore                                        = PruningScoreStore()
         self._timestep_list     : List[int]                                                = []
-        self.viz_layers         : Optional[List[str]]                                     = None
         self.score_dir          : Optional[str]                                            = None
         self.mask_token_id      : Optional[int]                                            = None
         self.total_timesteps    : int                                                      = 1000
         self.num_timesteps      : int                                                      = 32
         self.timestep_strategy  : str                                                      = "uniform"
-        self.mask_schedule      : str                                                      = "linear"
         self.damp               : float                                                    = 1e-3
         self.seed               : int                                                      = 42
-        self.skip_viz           : bool                                                     = False
         self.agg_method         : str                                                      = "log_decay"
         self.alpha_min          : float                                                    = 0.0
         self.alpha_max          : float                                                    = 1.0
-
-    def _get_arg(self, key: str, default: Any = None) -> Any:
-        method_kwargs = getattr(self.config, "method_kwargs", None)
-        if isinstance(method_kwargs, dict) and key in method_kwargs and method_kwargs[key] is not None:
-            return method_kwargs[key]
-        cfg_args = getattr(self.config, "args", None)
-        if cfg_args is not None:
-            if isinstance(cfg_args, dict) and key in cfg_args and cfg_args[key] is not None:
-                return cfg_args[key]
-            elif hasattr(cfg_args, key) and getattr(cfg_args, key) is not None:
-                return getattr(cfg_args, key)
-        if hasattr(self.config, key) and getattr(self.config, key) is not None:
-            return getattr(self.config, key)
-        for sub_name in ("calibration", "sparsity", "eval", "data"):
-            sub_cfg = getattr(self.config, sub_name, None)
-            if sub_cfg is not None:
-                if isinstance(sub_cfg, dict) and key in sub_cfg and sub_cfg[key] is not None:
-                    return sub_cfg[key]
-                elif hasattr(sub_cfg, key) and getattr(sub_cfg, key) is not None:
-                    return getattr(sub_cfg, key)
-        if isinstance(self.config, dict) and key in self.config and self.config[key] is not None:
-            return self.config[key]
-        return default
 
     # ── Layer-type helpers ─────────────────────────────────────────────── #
     def _is_up_proj(self, name: str) -> bool:
@@ -351,10 +324,8 @@ class KFACOBSDiffusionPruner(BasePruner):
         self.total_timesteps   = int(self._get_arg("total_timesteps",   self._get_arg("total_steps", 1000)))
         self.num_timesteps     = int(self._get_arg("num_timesteps",     self._get_arg("n_timesteps", 32)))
         self.timestep_strategy = str(self._get_arg("timestep_strategy", self._get_arg("timestep_schedule", "uniform")))
-        self.mask_schedule     = str(self._get_arg("mask_schedule",     "linear"))
         self.damp              = float(self._get_arg("damp",            1e-3))
         self.seed              = int(self._get_arg("seed",              getattr(self.config, "seed", 42)))
-        self.skip_viz          = bool(self._get_arg("skip_viz",         False))
         self.agg_method        = str(self._get_arg("agg_method",        self._get_arg("score_agg_method", self._get_arg("agg_strategy", "log_decay"))))
         self.alpha_min         = float(self._get_arg("alpha_min",       0.0))
         self.alpha_max         = float(self._get_arg("alpha_max",       1.0))
@@ -377,17 +348,12 @@ class KFACOBSDiffusionPruner(BasePruner):
         )
 
         score_dir = self._get_arg("score_dir")
-        if score_dir is None and not self.skip_viz:
+        if score_dir is None:
             out_dir = self._get_arg("output_dir", getattr(self.config, "output_dir", None))
             if out_dir:
                 score_dir = os.path.join(out_dir, "scores")
 
-        if score_dir and not self.skip_viz:
-            self.score_dir  = os.path.abspath(score_dir)
-            self.viz_layers = self._get_arg("viz_layers", None)
-        else:
-            self.score_dir  = None
-            self.viz_layers = None
+        self.score_dir = os.path.abspath(score_dir) if score_dir else None
 
     # ------------------------------------------------------------------ #
     #  Step 2 – Collect                                                    #
@@ -428,18 +394,11 @@ class KFACOBSDiffusionPruner(BasePruner):
                         mask_token_id   = self.mask_token_id,
                         t               = t_val,
                         total_timesteps = self.total_timesteps,
-                        mask_schedule   = self.mask_schedule,
                         seed            = self.seed,
                     )
                     self._collector.set_timestep(t_val)
                     try:
-                        loss = _llada_loss(
-                            model        = self.model,
-                            masked_ids   = noisy_ids,
-                            original_ids = input_ids,
-                            mask         = mask,
-                            device       = self.device,
-                        )
+                        loss = diffusion_loss(self.model, noisy_ids, input_ids, mask)
                         loss.backward()
                         self._collector.snapshot(t_val)
                         self.model.zero_grad(set_to_none=True)
@@ -542,7 +501,7 @@ class KFACOBSDiffusionPruner(BasePruner):
 
         logger.info(f"  [KFAC-OBS] Scores computed for {len(scores)}/{len(prunable_layers)} layers.")
 
-        if self.score_dir is not None and not self.skip_viz:
+        if self.score_dir is not None:
             os.makedirs(self.score_dir, exist_ok=True)
             # Save saliency scores
             torch.save(scores, os.path.join(self.score_dir, "obs_scores.pt"))

@@ -95,12 +95,10 @@ from data.diffusion_calibration import (
     get_timestep_schedule,
     mask_tokens,
 )
+from diffusion_eval_and_vis.lm_eval_utils import evaluate_tasks
 from export.serializer import Serializer
 from metrics.diffusion_pruning_score_store import PruningScoreStore
-from metrics.efficiency import EfficiencyMetrics
-from metrics.sparsity import SparsityMetrics
 from utils.logging_utils import setup_logging
-from visualization.score_visualizer import save_all
 
 # Import methods helpers
 from methods.kfac_obd_diffusion import (
@@ -123,6 +121,7 @@ from methods.kfac_obd_diffusion import (
 )
 
 # Import Dream evaluation helpers from compare_pruning_strategies_dream
+from utils.sparsity import measure_sparsity
 from compare_pruning_strategies_dream import (
     DreamLM,
     _wrap_dream_for_lm_eval,
@@ -134,7 +133,6 @@ from compare_pruning_strategies_dream import (
     _apply_coupled_structured_pruning,
     _apply_global_sparsity_pruning,
     _get_prunable_layers,
-    _measure_sparsity,
 )
 
 import lm_eval as _lm_eval_lib
@@ -196,13 +194,11 @@ class DreamKFACOBDPruner:
         self.total_timesteps = mkwargs.get("total_timesteps", 1000)
         self.num_timesteps = mkwargs.get("num_timesteps", 32)
         self.timestep_strategy = mkwargs.get("timestep_strategy", "uniform")
-        self.mask_schedule = mkwargs.get("mask_schedule", "linear")
         self.damp = mkwargs.get("damp", 1e-3)
         self.agg_method = mkwargs.get("agg_method", "sum")
         self.alpha_min = mkwargs.get("alpha_min", 0.0)
         self.alpha_max = mkwargs.get("alpha_max", 1.0)
         self.score_dir = getattr(config, "score_dir", None)
-        self.skip_viz = getattr(config, "skip_viz", False)
 
         self._collector: Optional[DiffusionKFACCollector] = None
         self._kfac_store: Dict[str, Dict[int, Dict[str, Optional[torch.Tensor]]]] = {}
@@ -259,7 +255,6 @@ class DreamKFACOBDPruner:
                         mask_token_id=self.mask_token_id,
                         t=t_val,
                         total_timesteps=self.total_timesteps,
-                        mask_schedule=self.mask_schedule,
                         seed=self.config.seed,
                     )
 
@@ -326,10 +321,8 @@ class DreamKFACOBDPruner:
                 store_save_path = os.path.join(self.score_dir, "pruning_scores.pkl")
                 self.score_store.save(store_save_path)
                 logger.info(f"  [DreamPruner] Saved score store ({len(self.score_store._raw)} layers) to '{store_save_path}'.")
-                if not self.skip_viz:
-                    save_all(self.score_store, output_dir=self.score_dir)
             except Exception as e:
-                logger.warning(f"Could not persist score store or visualisations: {e}")
+                logger.warning(f"Could not persist score store: {e}")
 
         return self.score_store.all_aggregated()
 
@@ -402,18 +395,28 @@ def evaluate_dream_model(
                 mc_num=mc_num,
                 device=device,
             )
-            task_res = _lm_eval_lib.simple_evaluate(
-                model=lm,
-                tasks=eval_tasks,
-                num_fewshot=0,
-                limit=eval_limit,
-                log_samples=False,
+            task_res = evaluate_tasks(      # gsm8k: built-in 5 shots, every other task zero-shot
+                lm, eval_tasks, limit=eval_limit, simple_evaluate=_lm_eval_lib.simple_evaluate,
             )
-            if task_res is not None:
-                for task, res_dict in task_res.get("results", {}).items():
-                    acc = res_dict.get("acc,none", res_dict.get("acc", float("nan")))
-                    results[f"acc_{task}"] = acc
-                    logger.info(f"    {task}: acc = {acc:.4f}")
+            for task, res_dict in task_res.get("results", {}).items():
+                acc = None
+                for k in (
+                    "acc,none",
+                    "acc",
+                    "exact_match,strict-match",
+                    "exact_match,flexible-extract",
+                    "exact_match,none",
+                    "exact_match",
+                    "acc_norm,none",
+                    "acc_norm",
+                ):
+                    if k in res_dict:
+                        acc = res_dict[k]
+                        break
+                if acc is None:
+                    acc = float("nan")
+                results[f"acc_{task}"] = acc
+                logger.info(f"    {task}: acc/em = {acc:.4f}")
         except Exception as exc:
             logger.warning(f"Downstream task evaluation failed: {exc}")
 
@@ -426,8 +429,8 @@ def evaluate_dream_model(
                 dataset=ds,
                 seq_len=seq_len,
                 device=device,
-                mc_num=min(mc_num, 32),
-                mc_batch_size=min(mc_batch_size, 4),
+                mc_num=mc_num,
+                mc_batch_size=mc_batch_size,
             )
             results[f"perplexity_{ds}"] = ppl
         except Exception as exc:
@@ -485,7 +488,6 @@ def parse_args() -> argparse.Namespace:
                         help="Number of denoising timesteps for K-FAC collection.")
     diff_g.add_argument("--timestep_strategy", default="uniform", choices=["uniform", "log", "quadratic"])
     diff_g.add_argument("--total_timesteps", type=int, default=1000)
-    diff_g.add_argument("--mask_schedule", default="linear", choices=["linear", "cosine", "sqrt"])
     diff_g.add_argument("--mask_token_id", type=int, default=DREAM_MASK_TOKEN_ID_DEFAULT)
     diff_g.add_argument("--agg_method", default="log_decay",
                         help="Temporal score aggregation method (sum, mean, log_decay, inv_linear, etc.).")
@@ -507,15 +509,14 @@ def parse_args() -> argparse.Namespace:
     layer_g.add_argument("--layers_to_prune", nargs="*", default=[], help="Substring patterns of layers to prune.")
     layer_g.add_argument("--layers_to_skip", nargs="*", default=[], help="Substring patterns of layers to skip.")
 
-    # Visualization
-    viz_g = p.add_argument_group("Visualisation")
-    viz_g.add_argument("--score_dir", default=None)
-    viz_g.add_argument("--skip_viz", action="store_true")
+    # Score storage
+    score_g = p.add_argument_group("Score storage")
+    score_g.add_argument("--score_dir", default=None, help="Where the per-timestep score store is saved (default <output_dir>/scores).")
 
     # Evaluation
     eval_g = p.add_argument_group("Evaluation")
     eval_g.add_argument("--eval_datasets", nargs="+", default=["wikitext2", "c4"])
-    eval_g.add_argument("--eval_tasks", nargs="*", default=["arc_easy", "winogrande", "piqa", "arc_challenge"])
+    eval_g.add_argument("--eval_tasks", nargs="*", default=["arc_easy", "winogrande", "piqa", "arc_challenge", "hellaswag", "boolq", "gsm8k"])
     eval_g.add_argument("--eval_seq_len", type=int, default=512)
     eval_g.add_argument("--eval_limit", type=lambda x: None if x.lower() == "none" else int(x), default=100)
     eval_g.add_argument("--mc_num", type=int, default=128)
@@ -616,7 +617,6 @@ def main() -> None:
             "total_timesteps": args.total_timesteps,
             "num_timesteps": args.num_timesteps,
             "timestep_strategy": args.timestep_strategy,
-            "mask_schedule": args.mask_schedule,
             "agg_method": args.agg_method,
             "alpha_min": args.alpha_min,
             "alpha_max": args.alpha_max,
@@ -625,7 +625,6 @@ def main() -> None:
 
     pruner = DreamKFACOBDPruner(model=model, config=config)
     pruner.score_dir = args.score_dir or os.path.join(args.output_dir, "scores")
-    pruner.skip_viz = args.skip_viz
 
     # 4. Acquire K-FAC Statistics & Compute Scores
     scores: Optional[Dict[str, torch.Tensor]] = None
@@ -709,7 +708,7 @@ def main() -> None:
         coupling_mode=args.coupling_mode,
         attn_coupling_mode=args.attn_coupling_mode,
     )
-    actual_sparsity = _measure_sparsity(model)
+    actual_sparsity = measure_sparsity(model)
     logger.info(f"Pruning applied. Actual global sparsity: {actual_sparsity * 100:.2f}% across {len(resolved_sparsities)} layers.")
     pruner.cleanup()
 

@@ -29,6 +29,36 @@ def _resolve_model_class(model_path: str, trust_remote_code: bool = True):
 
 def _llada_compat_patches(model_path: str) -> None:
     """Apply compatibility shims for dynamic modeling code if needed."""
+    import json
+    # Patch 0: Sanitize auto_map in local directory if AutoConfig and AutoModel point to different namespaces
+    if os.path.isdir(model_path):
+        cfg_path = os.path.join(model_path, "config.json")
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, "r") as f:
+                    cfg_dict = json.load(f)
+                auto_map = cfg_dict.get("auto_map", {})
+                if isinstance(auto_map, dict):
+                    auto_cfg = auto_map.get("AutoConfig", "")
+                    auto_model = auto_map.get("AutoModelForCausalLM") or auto_map.get("AutoModel", "")
+                    if "--" in auto_model and "--" not in auto_cfg:
+                        repo_prefix = auto_model.split("--")[0]
+                        cfg_dict["auto_map"]["AutoConfig"] = f"{repo_prefix}--{auto_cfg}"
+                        with open(cfg_path, "w") as f:
+                            json.dump(cfg_dict, f, indent=2)
+                        logger.info(f"Fixed mismatched auto_map AutoConfig in {cfg_path} with repo prefix '{repo_prefix}'.")
+                    elif "--" in auto_cfg and "--" not in auto_model:
+                        repo_prefix = auto_cfg.split("--")[0]
+                        if "AutoModel" in auto_map:
+                            cfg_dict["auto_map"]["AutoModel"] = f"{repo_prefix}--{auto_map['AutoModel']}"
+                        if "AutoModelForCausalLM" in auto_map:
+                            cfg_dict["auto_map"]["AutoModelForCausalLM"] = f"{repo_prefix}--{auto_map['AutoModelForCausalLM']}"
+                        with open(cfg_path, "w") as f:
+                            json.dump(cfg_dict, f, indent=2)
+                        logger.info(f"Fixed mismatched auto_map AutoModel in {cfg_path} with repo prefix '{repo_prefix}'.")
+            except Exception as e:
+                logger.debug(f"Could not sanitize auto_map in {cfg_path}: {e}")
+
     # Patch 1: all_tied_weights_keys property (with setter for post_init compatibility)
     if not hasattr(PreTrainedModel, "all_tied_weights_keys"):
         def _get_tied_keys(self):

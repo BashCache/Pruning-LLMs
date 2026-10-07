@@ -32,7 +32,7 @@ Column scores:
 
 Aggregated score (used for pruning decision)
 ─────────────────────────────────────────────
-    s = Σ_t  s(t)          (sum across all calibration timesteps)
+    s = Σ_t  s(t)          
 """
 
 import logging
@@ -50,6 +50,7 @@ from config.base_config import PruningConfig, SparsityScope, SparsityType
 from core.base_pruner import BasePruner
 from core.registry import registry
 from data.diffusion_calibration import (
+    diffusion_loss,
     get_diffusion_calibration_loader,
     get_mask_token_id,
     get_timestep_schedule,
@@ -63,7 +64,7 @@ logger = logging.getLogger(__name__)
 
 
 # ======================================================================== #
-#  Kronecker-OBD saliency score computation                                  #
+#  Kronecker-OBD saliency score computation                                                                       #
 # ======================================================================== #
 
 def _kfac_obd_row_scores(
@@ -100,67 +101,12 @@ def _kfac_obd_col_scores(
     return 0.5 * diag_A * diag_WtGW
 
 
-def _kfac_obd_2d_scores(
-    W: torch.Tensor,
-    stats: Dict[str, Optional[torch.Tensor]],
-) -> torch.Tensor:
-    """
-    Kronecker-OBD elementwise (2D) saliency score:
-        s_ij = 0.5 * diag(G)_i * W_{ij}^2 * diag(A)_j
-    """
-    dev = W.device
-    diag_G = stats["diag_G"].float().to(dev)  # (d_out,)
-    diag_A = stats["diag_A"].float().to(dev)  # (d_in,)
-    W_sq = W.float() ** 2                     # (d_out, d_in)
-    return 0.5 * diag_G.unsqueeze(1) * W_sq * diag_A.unsqueeze(0)
-
-
 # ======================================================================== #
 #  LLaDA loss                                                                #
 # ======================================================================== #
 
-def _llada_loss(
-    model         : nn.Module,
-    masked_ids    : torch.Tensor,   # (B, L)  corrupted input
-    original_ids  : torch.Tensor,   # (B, L)  clean target
-    mask          : Optional[torch.Tensor] = None, 
-    device        : Optional[torch.device] = None,
-) -> torch.Tensor:
-    """
-    Compute the discrete diffusion denoising loss for LLaDA.
-
-    The model outputs logits over the vocabulary for every position.
-    Loss is cross-entropy only at masked positions.
-
-        L = -Σ_{i: mask_i} log p_θ(x0_i | x_t)
-
-    If no tokens are masked (t=0) or mask is None, falls back to full cross-entropy.
-    """
-    out = model(masked_ids)
-    logits = out.logits if hasattr(out, "logits") else out
-
-    B, L, V      = logits.shape
-    logits_flat  = logits.reshape(B * L, V)        
-    targets_flat = original_ids.reshape(B * L)      
-
-    if mask is not None and mask.sum() > 0:
-        mask_flat = mask.reshape(B * L)             
-        loss = F.cross_entropy(
-            logits_flat[mask_flat],
-            targets_flat[mask_flat],
-            reduction="mean",
-        )
-    else:
-        loss = F.cross_entropy(
-            logits_flat,
-            targets_flat,
-            reduction="mean",
-        )
-    return loss
-
-
 # ======================================================================== #
-#  Main pruner                                                             #
+#  Main pruner                                                                                                                                      #
 # ======================================================================== #
 
 UP_PROJ_KEYWORDS = ("ff_proj", "up_proj", "gate_proj", "w1", "w3", "fc1", "c_fc")
@@ -169,39 +115,31 @@ ATTN_Q_KEYWORDS = ("q_proj", "w_q", "query")
 ATTN_K_KEYWORDS = ("k_proj", "w_k", "key")
 ATTN_V_KEYWORDS = ("v_proj", "w_v", "value")
 ATTN_OUT_KEYWORDS = ("attn_out", "o_proj", "w_o", "c_proj_attn", "out_proj")
-
 ALL_BLOCK_KEYWORDS = UP_PROJ_KEYWORDS + DOWN_PROJ_KEYWORDS + ATTN_Q_KEYWORDS + ATTN_K_KEYWORDS + ATTN_V_KEYWORDS + ATTN_OUT_KEYWORDS
-
 
 def _is_up_proj_layer(name: str, keywords: Tuple[str, ...] = UP_PROJ_KEYWORDS) -> bool:
     name_lower = name.lower()
     return any(kw in name_lower for kw in keywords)
 
-
 def _is_down_proj_layer(name: str, keywords: Tuple[str, ...] = DOWN_PROJ_KEYWORDS) -> bool:
     name_lower = name.lower()
     return any(kw in name_lower for kw in keywords)
-
 
 def _is_q_proj_layer(name: str, keywords: Tuple[str, ...] = ATTN_Q_KEYWORDS) -> bool:
     name_lower = name.lower()
     return any(kw in name_lower for kw in keywords)
 
-
 def _is_k_proj_layer(name: str, keywords: Tuple[str, ...] = ATTN_K_KEYWORDS) -> bool:
     name_lower = name.lower()
     return any(kw in name_lower for kw in keywords)
-
 
 def _is_v_proj_layer(name: str, keywords: Tuple[str, ...] = ATTN_V_KEYWORDS) -> bool:
     name_lower = name.lower()
     return any(kw in name_lower for kw in keywords)
 
-
 def _is_attn_out_layer(name: str, keywords: Tuple[str, ...] = ATTN_OUT_KEYWORDS) -> bool:
     name_lower = name.lower()
     return any(kw in name_lower for kw in keywords)
-
 
 def _get_block_prefix(name: str, keywords: Tuple[str, ...] = ALL_BLOCK_KEYWORDS) -> str:
     name_lower = name.lower()
@@ -211,7 +149,6 @@ def _get_block_prefix(name: str, keywords: Tuple[str, ...] = ALL_BLOCK_KEYWORDS)
             return name[:idx].rstrip(".")
     return name
 
-
 @registry.register("kfac_obd_diffusion")
 class KFACOBDDiffusionPruner(BasePruner):
     def __init__(self, model: nn.Module, config: PruningConfig):
@@ -220,60 +157,16 @@ class KFACOBDDiffusionPruner(BasePruner):
         self._kfac_store       : Dict[str, Dict[int, Dict[str, Optional[torch.Tensor]]]] = {}
         self.score_store       : PruningScoreStore                        = PruningScoreStore()
         self._timestep_list    : List[int]                                = []
-        self.viz_layers        : Optional[List[str]]                      = None
         self.score_dir         : Optional[str]                            = None
         self.mask_token_id     : Optional[int]                            = None
         self.total_timesteps   : int                                      = 1000
         self.num_timesteps     : int                                      = 32
         self.timestep_strategy : str                                      = "uniform"
-        self.mask_schedule     : str                                      = "linear"
         self.damp              : float                                    = 1e-3
         self.seed              : int                                      = 42
-        self.skip_viz          : bool                                     = False
         self.agg_method        : str                                      = "sum"
         self.alpha_min         : float                                    = 0.0
         self.alpha_max         : float                                    = 1.0
-
-    def _get_arg(self, key: str, default: Any = None) -> Any:
-        """
-        Extract configuration values dynamically from config fields, supporting:
-          1. config.method_kwargs (dict)
-          2. config.args (Namespace or dict)
-          3. Direct attributes on self.config
-          4. Sub-configs: config.calibration, config.sparsity, config.eval, config.data
-          5. self.config as dict
-        """
-        # 1. Check method_kwargs
-        method_kwargs = getattr(self.config, "method_kwargs", None)
-        if isinstance(method_kwargs, dict) and key in method_kwargs and method_kwargs[key] is not None:
-            return method_kwargs[key]
-
-        # 2. Check config.args (if args namespace or dict attached)
-        cfg_args = getattr(self.config, "args", None)
-        if cfg_args is not None:
-            if isinstance(cfg_args, dict) and key in cfg_args and cfg_args[key] is not None:
-                return cfg_args[key]
-            elif hasattr(cfg_args, key) and getattr(cfg_args, key) is not None:
-                return getattr(cfg_args, key)
-
-        # 3. Check direct attribute on self.config
-        if hasattr(self.config, key) and getattr(self.config, key) is not None:
-            return getattr(self.config, key)
-
-        # 4. Check sub-configs (calibration, sparsity, eval, data)
-        for sub_name in ("calibration", "sparsity", "eval", "data"):
-            sub_cfg = getattr(self.config, sub_name, None)
-            if sub_cfg is not None:
-                if isinstance(sub_cfg, dict) and key in sub_cfg and sub_cfg[key] is not None:
-                    return sub_cfg[key]
-                elif hasattr(sub_cfg, key) and getattr(sub_cfg, key) is not None:
-                    return getattr(sub_cfg, key)
-
-        # 5. Dict config
-        if isinstance(self.config, dict) and key in self.config and self.config[key] is not None:
-            return self.config[key]
-
-        return default
 
     def _is_up_proj(self, name: str) -> bool:
         keywords = tuple(self._get_arg("up_proj_keywords", UP_PROJ_KEYWORDS))
@@ -345,30 +238,16 @@ class KFACOBDDiffusionPruner(BasePruner):
         for n in layer_names:
             logger.info(f"    - {n}")
 
-        # Read full_matrix flag (True = also accumulate A/G matrices for EigenDamage)
-        self.full_matrix = bool(self._get_arg("full_matrix", False))
-        self._kfac_save_path      = self._get_arg("kfac_save_path", None)
-        self._full_kfac_save_path = self._get_arg("full_kfac_save_path", None)
+        self._kfac_save_path = self._get_arg("kfac_save_path", None)
 
-        if self.full_matrix:
-            logger.info(
-                "  [KFACOBDDiff] full_matrix=True: will also accumulate full "
-                "A (d_in×d_in) and G (d_out×d_out) matrices for EigenDamage."
-            )
-
-        self._collector = DiffusionKFACCollector(
-            self.model, layer_names, self.device,
-            full_matrix=self.full_matrix,
-        )
+        self._collector = DiffusionKFACCollector(self.model, layer_names, self.device)
 
         # Extract config values using config args
         self.num_timesteps = self._get_arg("num_timesteps", self._get_arg("n_timesteps", 32))
         self.timestep_strategy = self._get_arg("timestep_strategy", self._get_arg("timestep_schedule", "uniform"))
         self.total_timesteps = self._get_arg("total_timesteps", self._get_arg("total_steps", 1000))
-        self.mask_schedule = self._get_arg("mask_schedule", "linear")
         self.damp = self._get_arg("damp", 1e-3)
         self.seed = self._get_arg("seed", getattr(self.config, "seed", 42))
-        self.skip_viz = self._get_arg("skip_viz", False)
         self.agg_method = self._get_arg("agg_method", self._get_arg("score_agg_method", self._get_arg("agg_strategy", "sum")))
         self.alpha_min = float(self._get_arg("alpha_min", 0.0))
         self.alpha_max = float(self._get_arg("alpha_max", 1.0))
@@ -393,17 +272,12 @@ class KFACOBDDiffusionPruner(BasePruner):
         )
 
         score_dir = self._get_arg("score_dir")
-        if score_dir is None and not self.skip_viz:
+        if score_dir is None:
             out_dir = self._get_arg("output_dir", getattr(self.config, "output_dir", None))
             if out_dir:
                 score_dir = os.path.join(out_dir, "scores")
 
-        if score_dir and not self.skip_viz:
-            self.score_dir = os.path.abspath(score_dir)
-            self.viz_layers = self._get_arg("viz_layers", None)
-        else:
-            self.score_dir = None
-            self.viz_layers = None
+        self.score_dir = os.path.abspath(score_dir) if score_dir else None
 
     # ------------------------------------------------------------------ #
     #  Step 2 – Collect                                                  #
@@ -456,20 +330,13 @@ class KFACOBDDiffusionPruner(BasePruner):
                         mask_token_id   = self.mask_token_id,
                         t               = t_val,
                         total_timesteps = self.total_timesteps,
-                        mask_schedule   = self.mask_schedule,
                         seed            = self.seed,
                     )
 
                     self._collector.set_timestep(t_val)
 
                     try:
-                        loss = _llada_loss(
-                            model        = self.model,
-                            masked_ids   = noisy_ids,
-                            original_ids = input_ids,
-                            mask         = mask,
-                            device       = self.device,
-                        )
+                        loss = diffusion_loss(self.model, noisy_ids, input_ids, mask)
 
                         loss.backward()
 
@@ -505,30 +372,10 @@ class KFACOBDDiffusionPruner(BasePruner):
         # ── Save diagonal KFAC store ──────────────────────────────────────── #
         diag_save_path = getattr(self, "_kfac_save_path", None)
         if not diag_save_path:
-            diag_save_path = "kfac_store_activations_gradients_backup_2048_ctxlength_64timesteps_flare.pt"
+            diag_save_path = "kfac_store_activations_gradients_backup_2048_ctxlength_64timesteps.pt"
         os.makedirs(os.path.dirname(os.path.abspath(diag_save_path)), exist_ok=True)
         torch.save(self._kfac_store, diag_save_path)
         logger.info(f"  [KFACOBDDiff] Diagonal KFAC store saved → {diag_save_path}")
-
-        # ── Save full-matrix KFAC store (EigenDamage) ──────────────────── #
-        if getattr(self, "full_matrix", False):
-            full_mats = self._collector.get_full_matrices()
-            full_bytes = 0
-            for layer_mats in full_mats.values():
-                for mat in layer_mats.values():
-                    if mat is not None:
-                        full_bytes += mat.element_size() * mat.nelement()
-            logger.info(
-                f"  [KFACOBDDiff] Full-matrix store size: "
-                f"{full_bytes / (1024**3):.2f} GB  ({len(full_mats)} layers)"
-            )
-            full_save_path = getattr(self, "_full_kfac_save_path", None)
-            if not full_save_path:
-                full_save_path = "kfac_store_full_matrices.pt"
-            os.makedirs(os.path.dirname(os.path.abspath(full_save_path)), exist_ok=True)
-            torch.save(full_mats, full_save_path)
-            logger.info(f"  [KFACOBDDiff] Full-matrix KFAC store saved → {full_save_path}")
-
 
     # ------------------------------------------------------------------ #
     #  Step 3 – Compute scores                                           #
@@ -540,7 +387,7 @@ class KFACOBDDiffusionPruner(BasePruner):
           - Computes 1D column scores for input-pruned projections (down_proj, attn_out)
 
         These are stored in PruningScoreStore, then aggregated across timesteps.
-        Optionally saves the store and generates visualization plots.
+        Optionally saves the score store.
 
         dict  layer_name -> aggregated score tensor
         """
@@ -589,8 +436,8 @@ class KFACOBDDiffusionPruner(BasePruner):
 
         logger.info(self.score_store.summary())
 
-        # ── Persist + visualise ────────────────────────────────────── #
-        if self.score_dir is not None and not self.skip_viz:
+        # ── Persist ────────────────────────────────────────────────── #
+        if self.score_dir is not None:
             os.makedirs(self.score_dir, exist_ok=True)
 
             store_path = os.path.join(self.score_dir, "pruning_scores_INVERSE.pkl")

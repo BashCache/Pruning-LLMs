@@ -33,7 +33,6 @@ class Serializer:
             return None
         return obj
 
-    # ------------------------------------------------------------------ #
     @staticmethod
     def save_sparse_weights(model: nn.Module, output_dir: str) -> None:
         """

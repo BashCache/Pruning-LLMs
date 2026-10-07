@@ -19,7 +19,7 @@ class BasePruner(ABC):
     """
     Abstract base class for all pruning methods.
 
-    Pipeline call order (enforced by PruningPipeline):
+    Call order (driven by the entry scripts, e.g. run_diffusion.py):
         prepare()
             -> collect(calibration_loader)
                 -> compute_scores()
@@ -35,6 +35,18 @@ class BasePruner(ABC):
         self.config = config
         self.device = config.device
         self.state : Dict[str, Any] = {}
+
+    def _get_arg(self, key: str, default: Any = None) -> Any:
+        """
+        Look `key` up in config.method_kwargs, then as a top-level PruningConfig field, then in the
+        calibration / sparsity / eval sub-configs; the first non-None value wins, else `default`.
+        """
+        sources = [self.config.method_kwargs, self.config, self.config.calibration, self.config.sparsity, self.config.eval]
+        for src in sources:
+            val = src.get(key) if isinstance(src, dict) else getattr(src, key, None)
+            if val is not None:
+                return val
+        return default
 
     # ------------------------------------------------------------------ #
     #  Step 1 – Prepare                                                  #

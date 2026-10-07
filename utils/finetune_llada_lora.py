@@ -2,16 +2,16 @@
 LoRA Fine-tuning script for Pruned / Base LLaDA Diffusion Language Models.
 
 Supports:
-- Fine-tuning on a subset of C4, a subset of WikiText-2, or a balanced mixture of both.
+- Fine-tuning on a subset of C4, WikiText-2 or Alpaca (instruction data), or a balanced mixture
+  (mixed = C4 + WikiText-2; mixed_alpaca = C4 + WikiText-2 + Alpaca).
 - Discrete diffusion training objective (loss evaluated strictly on [MASK] tokens).
-- Dynamic timestep sampling (t ~ U(1, T)) and customizable masking schedules (linear, cosine, sqrt).
+- Dynamic timestep sampling (t ~ U(1, T)) with the linear masking ratio r(t) = t / T.
 - PEFT LoRA parameter-efficient fine-tuning with configurable target modules and rank.
 - Mixed precision (bfloat16 / fp16), gradient accumulation, cosine LR scheduling with warmup.
 - Validation evaluation and saving adapter checkpoints or merged model weights.
 """
 
 import os
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import sys
 import math
 import time
@@ -38,11 +38,12 @@ from transformers import (
     set_seed,
 )
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
-from peft import LoraConfig, get_peft_model, TaskType, prepare_model_for_kbit_training
+from peft import LoraConfig, get_peft_model, TaskType
 
-from transformers import BitsAndBytesConfig
 from safetensors import safe_open
-from bitsandbytes.optim import PagedAdamW8bit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # repo root, for `data`
+from data.diffusion_calibration import diffusion_loss  # noqa: E402
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
@@ -174,20 +175,12 @@ def _llada_compat_patches(model_path: str) -> None:
 
 
 # ======================================================================== #
-#  Diffusion Masking & Schedules                                           #
+#  Diffusion Masking                                                       #
 # ======================================================================== #
 
-def masking_ratio(t: int, total_timesteps: int = 64, schedule: str = "linear") -> float:
-    """Calculates the ratio r(t) of tokens to mask at timestep t in [1, total_timesteps]."""
-    ratio = t / total_timesteps
-    if schedule == "linear":
-        return ratio
-    elif schedule == "cosine":
-        return 1.0 - math.cos(math.pi / 2.0 * ratio)
-    elif schedule == "sqrt":
-        return math.sqrt(ratio)
-    else:
-        raise ValueError(f"Unknown schedule '{schedule}'. Choose: linear | cosine | sqrt")
+def masking_ratio(t: int, total_timesteps: int = 64) -> float:
+    """Ratio r(t) = t / T of tokens to mask at timestep t in [1, total_timesteps] (linear schedule)."""
+    return t / total_timesteps
 
 
 def mask_tokens(
@@ -195,23 +188,28 @@ def mask_tokens(
     mask_token_id: int,
     t: int,
     total_timesteps: int = 64,
-    schedule: str = "linear",
     generator: Optional[torch.Generator] = None,
+    protect_ends: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Corrupts clean token sequences by masking a fraction r(t) with mask_token_id.
+    protect_ends keeps the first and last position unmasked (Dream's convention).
     
     Returns:
         noisy_ids: corrupted tensor (B, L)
         mask: boolean tensor (B, L) where True indicates masked positions
     """
-    r = masking_ratio(t, total_timesteps, schedule)
+    r = masking_ratio(t, total_timesteps)
     rand = torch.rand(input_ids.shape, device=input_ids.device, generator=generator)
     mask = rand < r
+    if protect_ends:
+        mask[:, 0] = False
+        mask[:, -1] = False
     
     # Ensure at least 1 token is masked if r > 0 to avoid zero-loss degenerate batches
     if r > 0 and not mask.any():
-        rand_idx = torch.randint(0, input_ids.shape[1], (input_ids.shape[0], 1), device=input_ids.device)
+        lo, hi = (1, input_ids.shape[1] - 1) if protect_ends else (0, input_ids.shape[1])
+        rand_idx = torch.randint(lo, hi, (input_ids.shape[0], 1), device=input_ids.device)
         mask.scatter_(1, rand_idx, True)
 
     noisy_ids = input_ids.clone()
@@ -224,8 +222,9 @@ def compute_diffusion_loss(
     input_ids: torch.Tensor,
     mask_token_id: int,
     total_timesteps: int = 64,
-    schedule: str = "linear",
     generator: Optional[torch.Generator] = None,
+    shift_logits: bool = False,
+    protect_ends: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """
     Samples diffusion timesteps uniformly t ~ U(1, T), applies masking, 
@@ -248,8 +247,8 @@ def compute_diffusion_loss(
             mask_token_id=mask_token_id,
             t=t_val,
             total_timesteps=total_timesteps,
-            schedule=schedule,
             generator=generator,
+            protect_ends=protect_ends,
         )
         noisy_batch.append(noisy_seq)
         mask_batch.append(mask_seq)
@@ -257,19 +256,7 @@ def compute_diffusion_loss(
     noisy_ids = torch.cat(noisy_batch, dim=0)
     mask = torch.cat(mask_batch, dim=0)
 
-    # Forward pass
-    outputs = model(noisy_ids)
-    logits = outputs.logits if hasattr(outputs, "logits") else outputs
-
-    # Flatten tensors for loss calculation
-    logits_flat = logits.view(-1, logits.size(-1))
-    targets_flat = input_ids.view(-1)
-    mask_flat = mask.view(-1)
-
-    if mask_flat.sum() > 0:
-        loss = F.cross_entropy(logits_flat[mask_flat], targets_flat[mask_flat], reduction="mean")
-    else:
-        loss = F.cross_entropy(logits_flat, targets_flat, reduction="mean")
+    loss = diffusion_loss(model, noisy_ids, input_ids, mask, shift_logits=shift_logits)
 
     metrics = {
         "loss": loss.item(),
@@ -366,6 +353,73 @@ def load_wikitext_samples(
     return chunks
 
 
+ALPACA_PROMPT_WITH_INPUT = (
+    "Below is an instruction that describes a task, paired with an input that provides further context. "
+    "Write a response that appropriately completes the request.\n\n"
+    "### Instruction:\n{instruction}\n\n### Input:\n{input}\n\n### Response:\n{output}"
+)
+ALPACA_PROMPT_NO_INPUT = (
+    "Below is an instruction that describes a task. "
+    "Write a response that appropriately completes the request.\n\n"
+    "### Instruction:\n{instruction}\n\n### Response:\n{output}"
+)
+ALPACA_VAL_RECORDS = 3000          # records held out of training for validation (Alpaca has only a train split)
+
+
+def format_alpaca(record: Dict[str, str]) -> str:
+    """Standard Stanford-Alpaca prompt + response as one text."""
+    template = ALPACA_PROMPT_WITH_INPUT if (record.get("input") or "").strip() else ALPACA_PROMPT_NO_INPUT
+    return template.format(instruction=record["instruction"], input=record.get("input", ""), output=record["output"])
+
+
+def load_alpaca_samples(
+    num_samples: int,
+    seq_len: int,
+    tokenizer: Any,
+    split: str = "train",
+    seed: int = 42,
+    dataset_name: str = "tatsu-lab/alpaca",
+) -> List[torch.Tensor]:
+    """
+    Packs Alpaca instruction/response pairs into fixed-length token sequences, like the C4 / WikiText loaders:
+    each record is formatted with the standard Alpaca template, terminated with the EOS token, and the stream is
+    cut into `seq_len` chunks (so one chunk holds many examples).  Diffusion training then masks tokens anywhere in
+    the chunk.  Records are shuffled with `seed`; the last ALPACA_VAL_RECORDS form the validation pool, the rest the
+    training pool, so the two never share a record.
+    """
+    logger.info(f"Loading {num_samples} packed sequences from Alpaca '{dataset_name}' ({split} pool)...")
+    records = list(load_dataset(dataset_name, split="train"))
+    random.Random(seed).shuffle(records)
+    held_out = min(ALPACA_VAL_RECORDS, max(len(records) // 10, 1))
+    pool = records[-held_out:] if split in ("validation", "test") else records[:-held_out]
+
+    eos = getattr(tokenizer, "eos_token_id", None)
+    chunks, buffer = [], []
+    for rec in pool:
+        buffer.extend(tokenizer.encode(format_alpaca(rec), add_special_tokens=False))
+        if eos is not None:
+            buffer.append(eos)
+        while len(buffer) >= seq_len and len(chunks) < num_samples:
+            chunks.append(torch.tensor(buffer[:seq_len], dtype=torch.long))
+            buffer = buffer[seq_len:]
+        if len(chunks) >= num_samples:
+            break
+    if len(chunks) < num_samples:
+        logger.warning(f"Alpaca ({split} pool) yielded only {len(chunks)} of the {num_samples} requested sequences.")
+    random.Random(seed).shuffle(chunks)
+    logger.info(f"Loaded {len(chunks)} sequences from Alpaca ({split}).")
+    return chunks
+
+
+DATASET_COMPONENTS = {
+    "c4": ["c4"],
+    "wikitext2": ["wikitext2"],
+    "alpaca": ["alpaca"],
+    "mixed": ["c4", "wikitext2"],
+    "mixed_alpaca": ["c4", "wikitext2", "alpaca"],
+}
+
+
 def prepare_data_loaders(
     dataset_name: str,
     num_c4_samples: int,
@@ -375,22 +429,33 @@ def prepare_data_loaders(
     tokenizer: Any,
     seed: int = 42,
     num_eval_samples: int = 128,
+    num_alpaca_samples: int = 1000,
+    alpaca_name: str = "tatsu-lab/alpaca",
 ) -> Tuple[DataLoader, DataLoader]:
-    """Prepares training and validation DataLoaders for C4, WikiText-2, or a balanced mixture."""
+    """
+    Prepares training and validation DataLoaders for C4, WikiText-2, Alpaca or a mixture of them
+    (see DATASET_COMPONENTS).  The validation budget `num_eval_samples` is split evenly over the components.
+    """
+    if dataset_name not in DATASET_COMPONENTS:
+        raise ValueError(f"unknown dataset '{dataset_name}'; choose from {list(DATASET_COMPONENTS)}")
+    components = DATASET_COMPONENTS[dataset_name]
+    n_val = num_eval_samples // len(components)
     train_chunks = []
     val_chunks = []
 
-    if dataset_name in ["c4", "mixed"]:
-        c4_train = load_c4_samples(num_c4_samples, seq_len, tokenizer, split="train", seed=seed)
-        train_chunks.extend(c4_train)
-        c4_val = load_c4_samples(num_eval_samples // (2 if dataset_name == "mixed" else 1), seq_len, tokenizer, split="validation", seed=seed)
-        val_chunks.extend(c4_val)
+    if "c4" in components:
+        train_chunks.extend(load_c4_samples(num_c4_samples, seq_len, tokenizer, split="train", seed=seed))
+        val_chunks.extend(load_c4_samples(n_val, seq_len, tokenizer, split="validation", seed=seed))
 
-    if dataset_name in ["wikitext2", "mixed"]:
-        wiki_train = load_wikitext_samples(num_wiki_samples, seq_len, tokenizer, split="train", seed=seed)
-        train_chunks.extend(wiki_train)
-        wiki_val = load_wikitext_samples(num_eval_samples // (2 if dataset_name == "mixed" else 1), seq_len, tokenizer, split="test", seed=seed)
-        val_chunks.extend(wiki_val)
+    if "wikitext2" in components:
+        train_chunks.extend(load_wikitext_samples(num_wiki_samples, seq_len, tokenizer, split="train", seed=seed))
+        val_chunks.extend(load_wikitext_samples(n_val, seq_len, tokenizer, split="test", seed=seed))
+
+    if "alpaca" in components:
+        train_chunks.extend(load_alpaca_samples(num_alpaca_samples, seq_len, tokenizer, split="train",
+                                                seed=seed, dataset_name=alpaca_name))
+        val_chunks.extend(load_alpaca_samples(n_val, seq_len, tokenizer, split="validation",
+                                              seed=seed, dataset_name=alpaca_name))
 
     rng = random.Random(seed)
     rng.shuffle(train_chunks)
@@ -417,9 +482,10 @@ def evaluate(
     val_loader: DataLoader,
     mask_token_id: int,
     total_timesteps: int,
-    schedule: str,
     device: torch.device,
     dtype: torch.dtype,
+    shift_logits: bool = False,
+    protect_ends: bool = False,
 ) -> Dict[str, float]:
     """Evaluates diffusion loss and approximate perplexity on validation dataset."""
     model.eval()
@@ -434,7 +500,8 @@ def evaluate(
                 input_ids=input_ids,
                 mask_token_id=mask_token_id,
                 total_timesteps=total_timesteps,
-                schedule=schedule,
+                shift_logits=shift_logits,
+                protect_ends=protect_ends,
             )
         total_loss += loss.item()
         total_batches += 1
@@ -449,7 +516,7 @@ def evaluate(
 #  Main Training Routine                                                   #
 # ======================================================================== #
 
-def parse_args():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="LoRA Fine-tuning for Pruned LLaDA Diffusion Models")
     
     # Model & Tokenizer
@@ -459,12 +526,18 @@ def parse_args():
                         help="Tokenizer path (defaults to model_name_or_path)")
     
     # Data configuration
-    parser.add_argument("--dataset", type=str, default="mixed", choices=["c4", "wikitext2", "mixed"],
-                        help="Dataset to train on: c4, wikitext2, or mixed (both)")
+    parser.add_argument("--dataset", type=str, default="mixed",
+                        choices=["c4", "wikitext2", "alpaca", "mixed", "mixed_alpaca"],
+                        help="Dataset to train on: c4, wikitext2, alpaca, mixed (c4 + wikitext2) or "
+                             "mixed_alpaca (c4 + wikitext2 + alpaca)")
     parser.add_argument("--num_c4_samples", type=int, default=1000,
                         help="Number of C4 samples to load for training")
     parser.add_argument("--num_wiki_samples", type=int, default=1000,
                         help="Number of WikiText-2 samples to load for training")
+    parser.add_argument("--num_alpaca_samples", type=int, default=1000,
+                        help="Number of packed Alpaca sequences (seq_len tokens each) to load for training")
+    parser.add_argument("--alpaca_name", type=str, default="tatsu-lab/alpaca",
+                        help="HF dataset with instruction/input/output fields (e.g. yahma/alpaca-cleaned)")
     parser.add_argument("--num_eval_samples", type=int, default=128,
                         help="Number of validation samples to evaluate on")
     parser.add_argument("--seq_len", type=int, default=2048,
@@ -473,8 +546,6 @@ def parse_args():
     # Diffusion parameters
     parser.add_argument("--total_timesteps", type=int, default=64,
                         help="Total diffusion timesteps T (e.g. 64 or 1000)")
-    parser.add_argument("--mask_schedule", type=str, default="linear", choices=["linear", "cosine", "sqrt"],
-                        help="Masking ratio schedule")
     
     # LoRA Hyperparameters
     parser.add_argument("--lora_r", type=int, default=16, help="LoRA rank")
@@ -503,15 +574,35 @@ def parse_args():
     parser.add_argument("--fp16", action="store_true", help="Use float16 precision")
     parser.add_argument("--bf16", action="store_true", default=True, help="Use bfloat16 precision (recommended)")
 
-    # Memory-saving options
-    parser.add_argument("--load_in_8bit", action="store_true",
-                        help="Load model weights in 8-bit via bitsandbytes (reduces VRAM ~2x)")
-    parser.add_argument("--load_in_4bit", action="store_true",
-                        help="Load model weights in 4-bit via bitsandbytes NF4 (reduces VRAM ~4x)")
+    # Memory-saving option
     parser.add_argument("--gradient_checkpointing", action="store_true", default=False,
                         help="Enable gradient checkpointing to trade compute for memory")
 
-    return parser.parse_args()
+    return parser
+
+
+def parse_args():
+    return build_parser().parse_args()
+
+
+def sanitize_auto_map(model_dir: str) -> None:
+    """Fix auto_map in a saved config.json to prevent a dynamic-module namespace mismatch on reload."""
+    cfg_path = os.path.join(model_dir, "config.json")
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r") as f:
+                cfg_dict = json.load(f)
+            auto_map = cfg_dict.get("auto_map", {})
+            if isinstance(auto_map, dict):
+                auto_cfg = auto_map.get("AutoConfig", "")
+                auto_model = auto_map.get("AutoModelForCausalLM") or auto_map.get("AutoModel", "")
+                if "--" in auto_model and "--" not in auto_cfg:
+                    repo_prefix = auto_model.split("--")[0]
+                    cfg_dict["auto_map"]["AutoConfig"] = f"{repo_prefix}--{auto_cfg}"
+                    with open(cfg_path, "w") as f:
+                        json.dump(cfg_dict, f, indent=2)
+        except Exception as exc:
+            logger.warning(f"Could not sanitize auto_map in {cfg_path}: {exc}")
 
 
 def main():
@@ -556,34 +647,7 @@ def main():
     except Exception:
         load_kwargs["torch_dtype"] = dtype
 
-    using_quantization = args.load_in_8bit or args.load_in_4bit
-    if args.load_in_4bit:
-        if BitsAndBytesConfig is not None:
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=dtype,
-        )
-        load_kwargs["quantization_config"] = bnb_config
-        logger.info("Using 4-bit NF4 quantization (bitsandbytes).")
-        else:
-            logger.warning("bitsandbytes not installed; falling back to standard precision. "
-                           "Install with: pip install bitsandbytes")
-            using_quantization = False
-    elif args.load_in_8bit:
-        if BitsAndBytesConfig is not None:
-        bnb_config = BitsAndBytesConfig(load_in_8bit=True)
-        load_kwargs["quantization_config"] = bnb_config
-        logger.info("Using 8-bit quantization (bitsandbytes).")
-        else:
-            logger.warning("bitsandbytes not installed; falling back to standard precision. "
-                           "Install with: pip install bitsandbytes")
-            using_quantization = False
-
-    if not using_quantization:
-        # device_map lets HF handle placement; needed for quantized models too
-        load_kwargs["device_map"] = {"" : device}
+    load_kwargs["device_map"] = {"": device}   # HF handles placement
 
     base_model = AutoModelForCausalLM.from_pretrained(
         args.model_name_or_path,
@@ -591,23 +655,11 @@ def main():
     )
     base_model.config.use_cache = False
 
-    if not using_quantization:
-        # Already placed via device_map above
-        pass
-    # For quantized models, bitsandbytes handles device placement automatically
-
     # 3. Setup LoRA
     target_modules = [m.strip() for m in args.target_modules.split(",") if m.strip()]
     logger.info(f"Applying LoRA to target modules: {target_modules}")
 
-    # Prepare for k-bit training (casts layer norms to float32, sets requires_grad correctly)
-    if using_quantization:
-        base_model = prepare_model_for_kbit_training(
-            base_model,
-            use_gradient_checkpointing=args.gradient_checkpointing,
-        )
-        logger.info("Model prepared for k-bit training.")
-    elif args.gradient_checkpointing:
+    if args.gradient_checkpointing:
         try:
             if hasattr(base_model, "gradient_checkpointing_enable"):
                 base_model.gradient_checkpointing_enable()
@@ -643,37 +695,20 @@ def main():
         tokenizer=tokenizer,
         seed=args.seed,
         num_eval_samples=args.num_eval_samples,
+        num_alpaca_samples=args.num_alpaca_samples,
+        alpaca_name=args.alpaca_name,
     )
 
     # 5. Optimizer and Scheduler
     total_train_steps = (len(train_loader) // args.gradient_accumulation_steps) * args.num_epochs
     warmup_steps = int(total_train_steps * args.warmup_ratio)
 
-    # Use paged 8-bit AdamW when quantized to cut optimizer state memory ~4x
-    if using_quantization:
-        if PagedAdamW8bit is not None:
-        optimizer = PagedAdamW8bit(
-            model.parameters(),
-            lr=args.learning_rate,
-            weight_decay=args.weight_decay,
-            betas=(0.9, 0.95),
-        )
-        logger.info("Using PagedAdamW8bit optimizer (bitsandbytes).")
-    else:
-            logger.warning("bitsandbytes not available for optimizer; falling back to AdamW.")
-            optimizer = torch.optim.AdamW(
-                model.parameters(),
-                lr=args.learning_rate,
-                weight_decay=args.weight_decay,
-                betas=(0.9, 0.95),
-            )
-    else:
-        optimizer = torch.optim.AdamW(
-            model.parameters(),
-            lr=args.learning_rate,
-            weight_decay=args.weight_decay,
-            betas=(0.9, 0.95),
-        )
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=args.learning_rate,
+        weight_decay=args.weight_decay,
+        betas=(0.9, 0.95),
+    )
 
     lr_scheduler = get_cosine_schedule_with_warmup(
         optimizer=optimizer,
@@ -685,7 +720,7 @@ def main():
 
     # Initial Evaluation
     logger.info("Running initial zero-shot validation...")
-    val_metrics = evaluate(model, val_loader, mask_token_id, args.total_timesteps, args.mask_schedule, device, dtype)
+    val_metrics = evaluate(model, val_loader, mask_token_id, args.total_timesteps, device, dtype)
     logger.info(f"Initial Validation -> Loss: {val_metrics['val_loss']:.4f} | Perplexity: {val_metrics['val_perplexity']:.2f}")
 
     # 6. Training Loop
@@ -711,7 +746,6 @@ def main():
                     input_ids=input_ids,
                     mask_token_id=mask_token_id,
                     total_timesteps=args.total_timesteps,
-                    schedule=args.mask_schedule,
                 )
                 loss = loss / args.gradient_accumulation_steps
 
@@ -740,7 +774,6 @@ def main():
                         val_loader=val_loader,
                         mask_token_id=mask_token_id,
                         total_timesteps=args.total_timesteps,
-                        schedule=args.mask_schedule,
                         device=device,
                         dtype=dtype,
                     )
@@ -772,7 +805,7 @@ def main():
     logger.info(f"Training completed in {total_time / 60:.2f} minutes.")
 
     # 7. Final Evaluation & Save
-    final_val = evaluate(model, val_loader, mask_token_id, args.total_timesteps, args.mask_schedule, device, dtype)
+    final_val = evaluate(model, val_loader, mask_token_id, args.total_timesteps, device, dtype)
     logger.info(f"Final Validation -> Loss: {final_val['val_loss']:.4f} | Perplexity: {final_val['val_perplexity']:.2f}")
 
     final_adapter_dir = os.path.join(args.output_dir, "final_adapter")
@@ -786,12 +819,13 @@ def main():
         "dataset": args.dataset,
         "num_c4_samples": args.num_c4_samples,
         "num_wiki_samples": args.num_wiki_samples,
+        "num_alpaca_samples": args.num_alpaca_samples,
+        "alpaca_name": args.alpaca_name,
         "seq_len": args.seq_len,
         "lora_r": args.lora_r,
         "lora_alpha": args.lora_alpha,
         "target_modules": target_modules,
         "total_timesteps": args.total_timesteps,
-        "mask_schedule": args.mask_schedule,
         "final_val_loss": final_val["val_loss"],
         "final_val_perplexity": final_val["val_perplexity"],
         "best_val_loss": best_val_loss,
@@ -807,6 +841,9 @@ def main():
         merged_model = model.merge_and_unload()
         merged_model.save_pretrained(merged_dir)
         tokenizer.save_pretrained(merged_dir)
+
+        sanitize_auto_map(merged_dir)
+
         logger.info("Merged model saved successfully!")
 
     logger.info(f"All done! Results saved in {args.output_dir}")

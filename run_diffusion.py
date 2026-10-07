@@ -24,7 +24,6 @@ python run_diffusion.py \
     --num_timesteps      32 \
     --timestep_strategy  uniform \
     --total_timesteps    1000 \
-    --mask_schedule      linear \
     --agg_method         log_decay \
     --alpha_min          0.0 \
     --alpha_max          1.0 \
@@ -240,15 +239,6 @@ def parse_args() -> argparse.Namespace:
         help="Total number of timesteps T in the diffusion process.",
     )
     diff_g.add_argument(
-        "--mask_schedule",
-        default="linear",
-        choices=["linear", "cosine", "sqrt"],
-        help=(
-            "Masking ratio schedule r(t).  "
-            "'linear' (r=t/T) is the LLaDA default."
-        ),
-    )
-    diff_g.add_argument(
         "--mask_token_id",
         type=int,
         default=None,
@@ -304,32 +294,12 @@ def parse_args() -> argparse.Namespace:
         help="Damping coefficient for Hessian inversion.",
     )
     kfac_g.add_argument(
-        "--full_matrix",
-        action="store_true",
-        default=False,
-        help=(
-            "Also accumulate full K-FAC matrices A (d_in×d_in) and G (d_out×d_out) "
-            "aggregated across all calibration timesteps. Required for true "
-            "EigenDamage pruning in compare_2.py (--full_kfac_store). "
-            "WARNING: adds ~24 GB disk usage for LLaDA-8B."
-        ),
-    )
-    kfac_g.add_argument(
         "--kfac_save_path",
         default=None,
         metavar="PATH",
         help=(
             "Path to save the per-timestep diagonal KFAC store (.pt). "
             "Defaults to <output_dir>/kfac_store_diag.pt."
-        ),
-    )
-    kfac_g.add_argument(
-        "--full_kfac_save_path",
-        default=None,
-        metavar="PATH",
-        help=(
-            "Path to save the full-matrix KFAC store (.pt) when --full_matrix is set. "
-            "Defaults to <output_dir>/kfac_store_full_matrices.pt."
         ),
     )
 
@@ -353,22 +323,16 @@ def parse_args() -> argparse.Namespace:
         help="Substring patterns of layer names to SKIP (never prune).",
     )
 
-    # ── Score storage and visualisation ──────────────────────────────── #
-    viz_g = p.add_argument_group("Scores and visualisation")
-    viz_g.add_argument(
+    # ── Score storage ────────────────────────────────────────────────── #
+    score_g = p.add_argument_group("Score storage")
+    score_g.add_argument(
         "--score_dir",
         default=None,
         metavar="DIR",
         help=(
-            "If provided, OBD scores are saved here together with "
-            "all visualisation plots.  "
+            "Directory where OBD scores are saved.  "
             "Defaults to <output_dir>/scores."
         ),
-    )
-    viz_g.add_argument(
-        "--skip_viz",
-        action="store_true",
-        help="Skip all visualisation (useful for headless / CI runs).",
     )
 
     # ── Evaluation ────────────────────────────────────────────────────── #
@@ -383,11 +347,12 @@ def parse_args() -> argparse.Namespace:
     eval_g.add_argument(
         "--eval_tasks",
         nargs="*",
-        default=[],
+        default=["arc_easy", "winogrande", "piqa", "arc_challenge", "hellaswag", "boolq", "gsm8k"],
         metavar="TASK",
         help=(
-            "lm-evaluation-harness task names for downstream accuracy.  "
-            "Leave empty to skip."
+            "lm-evaluation-harness task names for downstream accuracy "
+            "(e.g. arc_easy winogrande piqa arc_challenge hellaswag boolq gsm8k). "
+            "Leave empty or pass 'none' to skip."
         ),
     )
     eval_g.add_argument(
@@ -423,35 +388,28 @@ def parse_args() -> argparse.Namespace:
 
 def build_config(args: argparse.Namespace) -> PruningConfig:
     """
-    Translate CLI arguments into a PruningConfig that the unified
-    PruningPipeline understands.
+    Translate CLI arguments into the PruningConfig the pruner reads.
     """
     # ── score_dir default ─────────────────────────────────────────────── #
     score_dir: Optional[str] = args.score_dir
-    if score_dir is None and not args.skip_viz:
+    if score_dir is None:
         score_dir = os.path.join(args.output_dir, "scores")
 
     # ── method_kwargs (everything LLaDA-specific) ─────────────────────── #
 
     # Resolve default save paths relative to output_dir
-    kfac_save_path      = args.kfac_save_path
-    full_kfac_save_path = args.full_kfac_save_path
+    kfac_save_path = args.kfac_save_path
     if kfac_save_path is None:
         kfac_save_path = os.path.join(args.output_dir, "kfac_store_diag.pt")
-    if full_kfac_save_path is None:
-        full_kfac_save_path = os.path.join(args.output_dir, "kfac_store_full_matrices.pt")
 
     method_kwargs = {
         # K-FAC
         "damp"                : args.damp,
-        "full_matrix"         : args.full_matrix,
         "kfac_save_path"      : kfac_save_path,
-        "full_kfac_save_path" : full_kfac_save_path,
         # Timestep schedule
         "num_timesteps"    : args.num_timesteps,
         "timestep_strategy": args.timestep_strategy,
         "total_timesteps"  : args.total_timesteps,
-        "mask_schedule"    : args.mask_schedule,
         # Timestep score aggregation
         "agg_method"       : args.agg_method,
         "strategy"         : args.agg_method,
@@ -465,7 +423,7 @@ def build_config(args: argparse.Namespace) -> PruningConfig:
         "cal_samples"      : args.cal_samples,
         "cal_batch_size"   : args.cal_batch_size,
         "seq_len"          : args.seq_len,
-        # Score storage + visualisation
+        # Score storage
         "score_dir"        : score_dir,
     }
 
@@ -616,7 +574,7 @@ def run(args: argparse.Namespace) -> None:
         logger.info("[6/8] Collecting K-FAC statistics across timesteps ...")
         pruner.collect(cal_loader)
 
-        logger.info("[7/8] Computing OBD scores and generating visualisations ...")
+        logger.info("[7/8] Computing OBD scores ...")
         scores = pruner.compute_scores()
 
         logger.info("[8/8] Applying structural pruning ...")
@@ -670,7 +628,6 @@ def _print_banner(args: argparse.Namespace) -> None:
         f"(n={args.cal_samples}, seq={args.seq_len})",
         f"  Timesteps          : {args.num_timesteps}  "
         f"({args.timestep_strategy})  T={args.total_timesteps}",
-        f"  Mask schedule      : {args.mask_schedule}",
         f"  Score aggregation  : {args.agg_method}"
         + (f" (alpha_min={args.alpha_min}, alpha_max={args.alpha_max})" if args.agg_method == "log_decay" else ""),
         f"  Damp               : {args.damp}",

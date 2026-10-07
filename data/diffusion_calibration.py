@@ -8,11 +8,9 @@ At each timestep t ∈ {1, …, T}, a fraction r(t) of the input tokens
 are replaced with a special [MASK] token.  The model is trained to
 predict the original tokens at the masked positions.
 
-Masking ratio schedules
-───────────────────────
-linear    : r(t) = t / T
-cosine    : r(t) = 1 - cos(π/2 · t/T)
-sqrt      : r(t) = sqrt(t / T)
+Masking ratio
+─────────────
+r(t) = t / T  (the linear schedule, as in LLaDA)
 
 The masking ratio is the discrete analogue of the noise level α̅(t)
 in continuous diffusion.
@@ -28,6 +26,7 @@ import random
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 from datasets import load_dataset
 from torch.utils.data import DataLoader, Dataset
 
@@ -93,72 +92,54 @@ def get_timestep_schedule(
 def masking_ratio(
     t               : int,
     total_timesteps : int  = 1000,
-    schedule        : str  = "linear",
 ) -> float:
     """
-    Fraction of tokens to mask at timestep t.
-
-    Schedules
-    ---------
-    linear   : r(t) = t / T                     (default for LLaDA)
-    cosine   : r(t) = 1 - cos(π/2 · t/T)
-    sqrt     : r(t) = sqrt(t / T)
+    Fraction of tokens to mask at timestep t (linear schedule, as in LLaDA):  r(t) = t / T
 
     At t=0  : r=0   (no masking, clean sequence)
     At t=T  : r=1   (fully masked)
     """
-    ratio = t / total_timesteps
-
-    if schedule == "linear":
-        return ratio
-    elif schedule == "cosine":
-        return 1.0 - math.cos(math.pi / 2.0 * ratio)
-    elif schedule == "sqrt":
-        return math.sqrt(ratio)
-    else:
-        raise ValueError(
-            f"Unknown mask schedule '{schedule}'. "
-            "Choose: linear | cosine | sqrt"
-        )
+    return t / total_timesteps
 
 
 # ======================================================================== #
 #  Token masking                                                             #
 # ======================================================================== #
 
+def diffusion_loss(model, noisy_ids: torch.Tensor, clean_ids: torch.Tensor, mask: Optional[torch.Tensor] = None,
+                   shift_logits: bool = False) -> torch.Tensor:
+    """
+    Masked-diffusion denoising loss: cross-entropy of the model's prediction on `noisy_ids` against `clean_ids`,
+    averaged over the masked positions (all positions if `mask` is None or empty).
+    shift_logits: Dream predicts token i at position i-1, so its logits are re-aligned with
+    cat([logits[:, :1], logits[:, :-1]]) first (LLaDA needs no shift).
+    """
+    out = model(noisy_ids)
+    logits = out.logits if hasattr(out, "logits") else out
+    if shift_logits:
+        logits = torch.cat([logits[:, :1], logits[:, :-1]], dim=1)
+    B, L, V = logits.shape
+    logits_flat, targets_flat = logits.reshape(B * L, V), clean_ids.reshape(B * L)
+    if mask is not None and mask.sum() > 0:
+        mask_flat = mask.reshape(B * L)
+        return F.cross_entropy(logits_flat[mask_flat], targets_flat[mask_flat], reduction="mean")
+    return F.cross_entropy(logits_flat, targets_flat, reduction="mean")
+
+
 def mask_tokens(
     input_ids       : torch.Tensor,    # (B, L)
     mask_token_id   : int,
     t               : int,
     total_timesteps : int  = 1000,
-    mask_schedule   : str  = "linear",
     seed            : Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Corrupt input_ids by masking a fraction r(t) of tokens.
-
-    Parameters
-    ----------
-    input_ids       : clean token ids  (B, L)
-    mask_token_id   : id of [MASK] token in tokenizer vocabulary
-    t               : current diffusion timestep
-    total_timesteps : T
-    mask_schedule   : masking ratio schedule name
-    seed            : optional RNG seed for reproducibility
-
-    Returns
-    -------
-    masked_ids      : corrupted token ids  (B, L)
-    mask            : boolean tensor (B, L), True where token is masked
-    """
     if seed is not None:
         generator = torch.Generator(device=input_ids.device)
         generator.manual_seed(seed + t)
     else:
         generator = None
 
-    r    = masking_ratio(t, total_timesteps, mask_schedule)
-    # Sample mask: each token is masked independently with probability r
+    r    = masking_ratio(t, total_timesteps)
     rand = torch.rand(
         input_ids.shape,
         device   = input_ids.device,
@@ -170,24 +151,12 @@ def mask_tokens(
 
     return masked_ids, mask
 
-
-# ======================================================================== #
-#  Dataset & Wrappers                                                        #
-# ======================================================================== #
-
 class TokenizerWrapper:
     def __init__(self, input_ids):
         self.input_ids = input_ids
 
 
 class TokenDataset(Dataset):
-    """
-    Holds a list of token samples (e.g. (inp, tar) tuples or tensor ids).
-    Squeezes any extra dimension so DataLoader batches them to [batch_size, seq_len].
-    No masking is applied here – masking is done dynamically inside
-    the pruner at each timestep.
-    """
-
     def __init__(self, samples: List[Any]):
         self.samples = samples
 
@@ -211,10 +180,6 @@ class TokenDataset(Dataset):
 
 TokenizedDataset = TokenDataset
 
-
-# ======================================================================== #
-#  Text corpus loaders                                                       #
-# ======================================================================== #
 
 def _load_wikitext2(num_samples: int, seq_len: int, tokenizer, seed: int):
     # Load train and test datasets
@@ -306,15 +271,11 @@ _LOADERS = {
 }
 
 
-# ======================================================================== #
-#  Public API                                                                #
-# ======================================================================== #
-
 def get_diffusion_calibration_loader(
     dataset_name : str       = "c4",
     num_samples  : int       = 128,
-    seq_len      : int       = 128,
-    batch_size   : int       = 4,
+    seq_len      : int       = 1024,
+    batch_size   : int       = 1,
     seed         : int       = 42,
     tokenizer                = None,
 ) -> DataLoader:
@@ -322,9 +283,6 @@ def get_diffusion_calibration_loader(
     Returns a DataLoader of clean token tensors (no masking applied yet).
     Masking is applied per-timestep inside the pruner.
     """
-    if tokenizer is None:
-        raise ValueError("tokenizer must be provided.")
-
     loader_fn = _LOADERS.get(dataset_name)
     if loader_fn is None:
         raise ValueError(
@@ -337,11 +295,6 @@ def get_diffusion_calibration_loader(
         f"dataset={dataset_name} | n={num_samples} | seq_len={seq_len}"
     )
     train_samples, _ = loader_fn(num_samples, seq_len, tokenizer, seed)
-
-    if not train_samples:
-        raise RuntimeError(
-            f"No calibration samples loaded from '{dataset_name}'."
-        )
 
     logger.info(f"  Calibration samples: {len(train_samples)}")
     return DataLoader(

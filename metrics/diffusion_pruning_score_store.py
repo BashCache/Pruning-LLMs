@@ -1,13 +1,23 @@
 """
-Stores Kronecker-OBD pruning scores across ALL layers and ALL timesteps.
+Stores pruning scores across ALL layers and ALL timesteps.
 
 Score tensor layout per layer:
-    scores[layer_name][timestep] = tensor of shape (n_rows,)
-                                   one scalar per row (structural pruning)
+    scores[layer_name][timestep] = tensor of shape (n_rows,) or (d_out, d_in)
+                                   one scalar per row (structural) or full 2-D
 
 After calling aggregate(), we also store:
-    aggregated[layer_name] = tensor of shape (n_rows,)
-                             summed across all timesteps
+    aggregated[layer_name] = score tensor aggregated across all timesteps.
+
+Supported aggregation methods
+------------------------------
+  'sum'          : unweighted sum:                 s = Σ_t s(t)
+  'mean'/'average': uniform average:               s = (1/|T|) Σ_t s(t)
+  'max_pooling'  : element-wise max across t:      s = max_t s(t)
+  'log_decay'    : log-decay timestep weighting:   s = Σ_t α_t · s(t)
+  'snr'          : SNR(t)-weighted sum (normalised):
+                     SNR(t) = (1 - r(t)) / r(t),  r(t) = t / T
+                     s = Σ_t [SNR(t) / Z] · s(t)
+                   Up-weights low-noise (signal-rich) timesteps.
 """
 
 import logging
@@ -17,11 +27,9 @@ from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 
 import torch
-
 import math
 
 logger = logging.getLogger(__name__)
-
 
 class PruningScoreStore:
     """
@@ -68,32 +76,56 @@ class PruningScoreStore:
         custom_weights: Optional[Dict[int, float]] = None,
     ) -> None:
         """
-        For every layer, aggregate the per-row scores across all timesteps and
-        store the result in self._aggregated[layer_name].
+        For every layer, aggregate per-timestep scores into a single tensor
+        and store in self._aggregated[layer_name].
 
         Parameters
         ----------
-        method : 'sum' | 'log_decay' | 'mean'
-            Aggregation method.
-            - 'sum': unweighted sum over timesteps:
-                s = sum_t s(t)
-            - 'mean': average over timesteps:
-                s = (1/|T|) sum_t s(t)
-            - 'log_decay': logarithmic weighting where:
-                alpha_t = alpha_min + ((alpha_max - alpha_min) / ln(T)) * ln(T - t + 1)
-                s = sum_t alpha_t * s(t)
+        method : 'sum' | 'mean' | 'average' | 'max_pooling' | 'log_decay' | 'snr'
+
+            - 'sum'            : s = Σ_t s(t)
+            - 'mean'/'average' : s = (1/|T|) Σ_t s(t)
+            - 'max_pooling'    : s = max_t s(t)  (element-wise)
+            - 'log_decay'      : s = Σ_t α_t · s(t),
+                                   α_t = alpha_min + (alpha_max-alpha_min)/ln(T)
+                                         * ln(T - t + 1)
+            - 'snr'            : s = Σ_t w_t · s(t),
+                                   w_t = SNR(t) / Z,
+                                   SNR(t) = (1 - r(t)) / r(t),  r(t) = t/T
+                                   (up-weights low-noise, signal-rich timesteps)
+
         total_timesteps : T in the diffusion process (e.g. 1000).
-        alpha_min : minimum alpha weight at t=T (for log_decay).
-        alpha_max : maximum alpha weight at t=1 (for log_decay).
-        custom_weights : optional dict mapping timestep -> weight float.
+        alpha_min       : minimum weight at t=T (for log_decay).
+        alpha_max       : maximum weight at t=1 (for log_decay).
+        custom_weights  : optional dict {timestep -> weight}; overrides method.
         """
         self._timesteps.sort()
         self._aggregated.clear()
 
-        # Compute per-timestep weights
+        # ── max_pooling: bypass the weight-vector path entirely ──────────── #
+        if custom_weights is None and method == "max_pooling":
+            for layer_name in self._layer_order:
+                ts_scores = self._raw[layer_name]
+                if not ts_scores:
+                    continue
+                t_sorted = sorted(ts_scores.keys())
+                stacked = torch.stack(
+                    [ts_scores[t].float() for t in t_sorted], dim=0
+                )  # (T, n_rows)  or  (T, d_out, d_in)
+                self._aggregated[layer_name] = stacked.max(dim=0).values
+
+            logger.info(
+                f"[ScoreStore] Aggregated scores (max_pooling) for "
+                f"{len(self._aggregated)} layers over "
+                f"{len(self._timesteps)} timesteps."
+            )
+            return
+
+        # ── weight-based path ────────────────────────────────────────────── #
         weights: Dict[int, float] = {}
         if custom_weights is not None:
             weights = custom_weights
+
         elif method in ("log_decay", "log_weighted", "weighted", "log"):
             log_T = math.log(total_timesteps) if total_timesteps > 1 else 1.0
             for t in self._timesteps:
@@ -105,17 +137,37 @@ class PruningScoreStore:
                 f"alpha_min={alpha_min}, alpha_max={alpha_max}): "
                 f"{ {t: round(w, 4) for t, w in sorted(weights.items())} }"
             )
-        elif method == "mean":
+
+        elif method == "snr":
+            # SNR(t) = (1 - r(t)) / r(t),  r(t) = t / T  (linear masking schedule)
+            # High SNR at low t (few masks) → up-weights signal-rich timesteps.
+            # Weights are normalised so Σ_t w_t = 1.
+            raw_w: Dict[int, float] = {}
+            for t in self._timesteps:
+                r = max(t / max(total_timesteps, 1), 1e-6)
+                raw_w[t] = (1.0 - r) / r
+            total_w = sum(raw_w.values()) + 1e-12
+            for t in self._timesteps:
+                weights[t] = raw_w[t] / total_w
+            logger.info(
+                f"[ScoreStore] Using SNR timestep weights (T={total_timesteps}): "
+                f"{ {t: round(w, 4) for t, w in sorted(weights.items())} }"
+            )
+
+        elif method in ("mean", "average"):
             n_t = max(len(self._timesteps), 1)
             for t in self._timesteps:
                 weights[t] = 1.0 / n_t
+
         elif method == "sum":
             for t in self._timesteps:
                 weights[t] = 1.0
+
         else:
             raise ValueError(
                 f"Unknown aggregation method '{method}'. "
-                "Choose: 'sum' | 'log_decay' | 'mean'"
+                "Choose: 'sum' | 'mean' | 'average' | 'max_pooling' | "
+                "'log_decay' | 'snr'"
             )
 
         for layer_name in self._layer_order:
@@ -171,7 +223,6 @@ class PruningScoreStore:
 
     def all_aggregated(self) -> Dict[str, torch.Tensor]:
         return dict(self._aggregated)
-
     # ------------------------------------------------------------------ #
     #  Serialisation                                                       #
     # ------------------------------------------------------------------ #
