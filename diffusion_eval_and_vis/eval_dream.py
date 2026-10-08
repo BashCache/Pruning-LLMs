@@ -536,6 +536,8 @@ def build_parser() -> argparse.ArgumentParser:
     ppl.add_argument("--ppl_datasets", nargs="*", default=["wikitext2", "c4"], metavar="DS",
                      help="Perplexity datasets to evaluate. Leave empty or pass 'none' to skip.")
     ppl.add_argument("--ppl_seq_len", type=int, default=512, metavar="L")
+    ppl.add_argument("--skip_ppl", action="store_true",
+                     help="Skip the perplexity evaluation entirely (overrides --ppl_datasets).")
 
     lme = p.add_argument_group("lm-eval Tasks")
     lme.add_argument("--tasks", nargs="+", default=[], metavar="TASK",
@@ -587,7 +589,7 @@ def main(argv: Optional[List[str]] = None) -> dict:
         model.eval()
 
     # ── Perplexity (all test sequences) ──────────────────────────────── #
-    datasets_ = [d for d in (args.ppl_datasets or []) if d.lower() not in ("none", "null", "")]
+    datasets_ = [] if args.skip_ppl else [d for d in (args.ppl_datasets or []) if d.lower() not in ("none", "null", "")]
     for ds in datasets_:
         results[f"perplexity_{ds}"] = evaluate_perplexity_dream(
             model, tokenizer, ds, args.ppl_seq_len, args.device,
