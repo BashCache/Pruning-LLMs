@@ -495,7 +495,7 @@ def build_parser() -> argparse.ArgumentParser:
 
    lme = p.add_argument_group("lm-eval Tasks")
    lme.add_argument("--tasks",          nargs="+",
-                    default=["arc_easy", "winogrande", "piqa", "arc_challenge", "hellaswag", "boolq"],
+                    default=["arc_easy", "winogrande", "piqa", "arc_challenge", "boolq"],
                     metavar="TASK",
                     help="e.g. arc_easy winogrande piqa arc_challenge hellaswag boolq gsm8k. Pass 'none' to skip.")
    lme.add_argument("--batch_size",     type=int,   default=32,
