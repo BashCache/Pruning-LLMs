@@ -540,7 +540,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Skip the perplexity evaluation entirely (overrides --ppl_datasets).")
 
     lme = p.add_argument_group("lm-eval Tasks")
-    lme.add_argument("--tasks", nargs="+", default=[], metavar="TASK",
+    lme.add_argument("--tasks", nargs="+", default=["arc_easy", "winogrande", "piqa", "arc_challenge", "hellaswag", "boolq"], metavar="TASK",
                      help="Log-likelihood tasks, e.g. arc_easy arc_challenge piqa winogrande")
     lme.add_argument("--batch_size", type=int, default=32,
                      help="MC samples evaluated per forward pass (standard setting: mc_num 128, batch 32)")
