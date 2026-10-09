@@ -9,7 +9,7 @@ Dream-specific differences:
 - Logits are shifted by one position (position i-1 predicts token i), so the loss re-aligns them.
 - The first and last token are never masked (the same convention eval_dream.py scores with).
 - No LLaDA compat patches: pruned Dream checkpoints keep the original tensor shapes (weights are zeroed).
-- LoRA targets Dream's Qwen-style projections (q/k/v/o_proj, gate/up/down_proj).
+- LoRA targets only Dream's MLP projections (gate/up/down_proj).
 """
 
 import os
@@ -30,6 +30,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # repo root, f
 from diffusion_eval_and_vis.eval_dream import DREAM_MASK_TOKEN_ID_DEFAULT  # noqa: E402
 from utils.finetune_llada_lora import (  # noqa: E402
     build_parser,
+    lora_target_regex,
+    mask_pruned_attention_lora,
+    verify_pruned_attention_zero,
     compute_diffusion_loss,
     evaluate,
     prepare_data_loaders,
@@ -38,7 +41,7 @@ from utils.finetune_llada_lora import (  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-DREAM_LORA_TARGETS = "q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj"
+DREAM_LORA_TARGETS = "gate_proj,up_proj,down_proj"   # MLP only
 DREAM_LOSS_KW = dict(shift_logits=True, protect_ends=True)
 
 
@@ -86,7 +89,10 @@ def main():
 
     # 3. LoRA
     target_modules = [m.strip() for m in args.target_modules.split(",") if m.strip()]
-    logger.info(f"Applying LoRA to target modules: {target_modules}")
+    if args.mask_pruned_attention:
+        target_modules += [m for m in ("q_proj", "k_proj", "v_proj", "o_proj") if m not in target_modules]
+    logger.info(f"Applying LoRA to target modules: {target_modules}"
+                + (" + output head" if args.lora_output_head else " (output head excluded)"))
 
     if args.gradient_checkpointing:
         try:
@@ -99,13 +105,14 @@ def main():
     lora_config = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
-        target_modules=target_modules,
+        target_modules=lora_target_regex(target_modules, output_head=args.lora_output_head),
         lora_dropout=args.lora_dropout,
         bias="none",
         task_type=TaskType.CAUSAL_LM,
     )
     model = get_peft_model(base_model, lora_config)
     model.print_trainable_parameters()
+    attn_masks = mask_pruned_attention_lora(model) if args.mask_pruned_attention else None
 
     # 4. Data
     train_loader, val_loader = prepare_data_loaders(
@@ -227,6 +234,8 @@ def main():
         "lora_r": args.lora_r,
         "lora_alpha": args.lora_alpha,
         "target_modules": target_modules,
+        "lora_output_head": args.lora_output_head,
+        "mask_pruned_attention": args.mask_pruned_attention,
         "total_timesteps": args.total_timesteps,
         "final_val_loss": final_val["val_loss"],
         "final_val_perplexity": final_val["val_perplexity"],
@@ -240,6 +249,8 @@ def main():
         merged_dir = os.path.join(args.output_dir, "merged_model")
         logger.info(f"Merging LoRA weights into base model and saving to {merged_dir}...")
         merged_model = model.merge_and_unload()
+        if attn_masks is not None:
+            verify_pruned_attention_zero(merged_model, attn_masks)
         merged_model.save_pretrained(merged_dir)
         tokenizer.save_pretrained(merged_dir)
         sanitize_auto_map(merged_dir)

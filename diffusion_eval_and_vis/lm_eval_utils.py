@@ -2,8 +2,10 @@
 lm_eval_utils.py - flatten lm-eval results into {name: value}.
 """
 
+import json
 import logging
 import math
+import os
 from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -66,7 +68,7 @@ def evaluate_tasks(model, tasks: List[str], limit: Optional[int] = None, model_a
     tasks = list(tasks)
     groups = [
         ([t for t in tasks if t not in BUILTIN_FEWSHOT_TASKS], 0),
-        ([t for t in tasks if t in BUILTIN_FEWSHOT_TASKS], None), 
+        ([t for t in tasks if t in BUILTIN_FEWSHOT_TASKS], None),
     ]
     merged: Optional[dict] = None
     for group, shots in groups:
@@ -79,4 +81,33 @@ def evaluate_tasks(model, tasks: List[str], limit: Optional[int] = None, model_a
         merged = res if merged is None else _merge_results(merged, res)
     if merged is not None:
         logger.info(f"n-shot per task: {merged.get('n-shot', {})}")
+    return merged
+
+
+def evaluate_tasks_each(model, tasks: List[str], limit: Optional[int] = None, output_path: Optional[str] = None,
+                        results: Optional[Dict[str, float]] = None) -> dict:
+    """
+    Evaluate the tasks one at a time, in the given order, and report each task the moment it finishes: all of its
+    metrics are logged, copied into the flat `results` dict (if given), and the lm-eval result so far is written to
+    `output_path` (if given).  Each task goes through evaluate_tasks, so the few-shot policy is unchanged
+    (gsm8k keeps its built-in 5 shots, every other task is zero-shot).  Returns the merged lm-eval result.
+    """
+    merged: Optional[dict] = None
+    for i, task in enumerate(tasks, 1):
+        res = evaluate_tasks(model, [task], limit=limit)
+        merged = res if merged is None else _merge_results(merged, res)
+        flat = extract_task_metrics(res)
+        flat.setdefault(f"acc_{task}", headline(flat, task))     # strict-match for GSM8K, acc otherwise
+        if results is not None:
+            results.update(flat)
+        logger.info(f"[{i}/{len(tasks)}] {task}: acc/em={flat[f'acc_{task}']:.4f}")
+        for name, val in flat.items():
+            if name != f"acc_{task}":
+                logger.info(f"      {name} = {val:.4f}")
+        if output_path:
+            os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+            with open(output_path, "w") as f:
+                json.dump(merged, f, indent=2, default=str)
+    if output_path:
+        logger.info(f"Results saved to: {output_path}")
     return merged

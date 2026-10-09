@@ -56,7 +56,7 @@ if PROJECT_ROOT not in sys.path:
 
 from data.calibration import _load_wikitext2, _load_c4  # noqa: E402
 from diffusion_eval_and_vis.diffusion_generate import truncate_at_stops  # noqa: E402
-from diffusion_eval_and_vis.lm_eval_utils import evaluate_tasks, extract_task_metrics, headline  # noqa: E402
+from diffusion_eval_and_vis.lm_eval_utils import evaluate_tasks_each  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -540,10 +540,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Skip the perplexity evaluation entirely (overrides --ppl_datasets).")
 
     lme = p.add_argument_group("lm-eval Tasks")
-    lme.add_argument("--tasks", nargs="+", default=["arc_easy", "winogrande", "piqa", "arc_challenge", "hellaswag", "boolq"], metavar="TASK",
+    lme.add_argument("--tasks", nargs="+", default=["arc_easy", "winogrande", "piqa", "arc_challenge",  "boolq"], metavar="TASK",
                      help="Log-likelihood tasks, e.g. arc_easy arc_challenge piqa winogrande")
-    lme.add_argument("--batch_size", type=int, default=32,
-                     help="MC samples evaluated per forward pass (standard setting: mc_num 128, batch 32)")
+    lme.add_argument("--batch_size", type=int, default=16,
+                     help="MC samples evaluated per forward pass (mc_num 128 with batch 16 by default)")
     lme.add_argument("--mc_num", type=int, default=128, help="MC iterations; must be divisible by batch_size")
     lme.add_argument("--limit", type=int, default=None,
                      help="Limit the number of examples evaluated per task (for debugging)")
@@ -605,17 +605,9 @@ def main(argv: Optional[List[str]] = None) -> dict:
             classifier_free_guidance=args.cfg, diffusion_steps=args.steps, gen_length=args.gen_length,
             gen_alg=args.gen_alg,
         )
+        # one task at a time: each task's results are logged (and saved to --output_path) as soon as it finishes.
         # gsm8k keeps lm-eval's built-in 5 shots, every other task is zero-shot
-        task_results = evaluate_tasks(lm, args.tasks, limit=args.limit)
-        results.update(extract_task_metrics(task_results))
-        for task in task_results.get("results", {}):
-            results.setdefault(f"acc_{task}", headline(results, task))   # strict-match for GSM8K, acc otherwise
-            logger.info(f"  {task}: acc/em={results[f'acc_{task}']:.4f}")
-        if args.output_path:
-            os.makedirs(os.path.dirname(os.path.abspath(args.output_path)), exist_ok=True)
-            with open(args.output_path, "w") as f:
-                json.dump(task_results, f, indent=2, default=str)
-            logger.info(f"Results saved to: {args.output_path}")
+        evaluate_tasks_each(lm, args.tasks, limit=args.limit, output_path=args.output_path, results=results)
 
     print("\n" + "=" * 60)
     print("Evaluation Summary")

@@ -12,6 +12,7 @@ Supports:
 """
 
 import os
+import re
 import sys
 import math
 import time
@@ -551,7 +552,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lora_r", type=int, default=16, help="LoRA rank")
     parser.add_argument("--lora_alpha", type=int, default=32, help="LoRA alpha scaling factor")
     parser.add_argument("--lora_dropout", type=float, default=0.05, help="LoRA dropout")
-    parser.add_argument("--target_modules", type=str, default="q_proj,k_proj,v_proj,attn_out,ff_proj,up_proj,ff_out",
+    parser.add_argument("--target_modules", type=str, default="ff_proj,up_proj,ff_out",
                         help="Comma-separated names of linear modules to apply LoRA to")
     
     # Training Hyperparameters
@@ -578,6 +579,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gradient_checkpointing", action="store_true", default=False,
                         help="Enable gradient checkpointing to trade compute for memory")
 
+    parser.add_argument("--lora_output_head", action=argparse.BooleanOptionalAction, default=True,
+                        help="Also put LoRA on the (unpruned) output head (LLaDA transformer.ff_out / lm_head); "
+                             "--no-lora_output_head restricts LoRA to the transformer blocks")
+
+    parser.add_argument("--mask_pruned_attention", action="store_true", default=False,
+                        help="Also adapt the attention projections (q/k/v and the output projection), but only on "
+                             "the channels that survived pruning: the pruned all-zero rows/columns stay exactly zero "
+                             "through training and merging")
+
     return parser
 
 
@@ -603,6 +613,89 @@ def sanitize_auto_map(model_dir: str) -> None:
                         json.dump(cfg_dict, f, indent=2)
         except Exception as exc:
             logger.warning(f"Could not sanitize auto_map in {cfg_path}: {exc}")
+
+
+# Output heads: LLaDA `model.transformer.ff_out` (same short name as the block MLP output), Dream / HF `lm_head`.
+_OUTPUT_HEAD_REGEX = r"(?:.*\.)?transformer\.ff_out|(?:.*\.)?lm_head"
+
+
+def lora_target_regex(names: List[str], output_head: bool = False) -> str:
+    """
+    PEFT regex matching the named linears inside the transformer blocks, plus the output head if `output_head`.
+    LLaDA's output head is also called `ff_out`, so a bare name list would put LoRA on the head implicitly; the
+    regex keeps that an explicit choice.
+    """
+    blocks = r".*\.(?:blocks|layers)\.\d+\.(?:\w+\.)?(?:" + "|".join(re.escape(n) for n in names) + ")"
+    return f"{blocks}|{_OUTPUT_HEAD_REGEX}" if output_head else blocks
+
+
+# Attention projections whose pruned OUTPUT channels are all-zero rows (q/k/v) vs whose pruned INPUT channels are
+# all-zero columns (the output projection): LLaDA calls it `attn_out`, Dream `o_proj`.
+_ATTN_ROW_PRUNED = ("q_proj", "k_proj", "v_proj")
+_ATTN_COL_PRUNED = ("attn_out", "o_proj")
+
+
+def mask_pruned_attention_lora(model) -> Dict[str, Tuple[str, torch.Tensor]]:
+    """
+    Confine the LoRA update of the attention projections to the channels that survived pruning, so the pruned
+    (all-zero) rows of q/k/v and columns of the output projection stay exactly zero through training and merging.
+
+    dW = B @ A, with B (d_out x r) and A (r x d_in):
+      q/k/v      : zero the rows of B of the pruned output channels (and mask their gradient);
+      attn_out   : zero the columns of A of the pruned input channels (and mask their gradient).
+    lora_B starts at zero and masked gradients leave it untouched under AdamW.  The input of a pruned attn_out column is
+    exactly zero as long as the matching v_proj row is (no attention biases, or a zeroed bias on the pruned rows).
+
+    Returns {module name -> ("row" | "col", pruned mask)}, for verify_pruned_attention_zero after merging.
+    """
+    from peft.tuners.lora import LoraLayer
+    masks: Dict[str, Tuple[str, torch.Tensor]] = {}
+    for name, mod in model.named_modules():
+        if not isinstance(mod, LoraLayer):
+            continue
+        short = name.split(".")[-1]
+        if short not in _ATTN_ROW_PRUNED + _ATTN_COL_PRUNED:
+            continue
+        w = mod.get_base_layer().weight.detach()
+        adapter = next(iter(mod.lora_A))
+        if short in _ATTN_ROW_PRUNED:
+            pruned = (w.abs().sum(dim=1) == 0)
+            target, kind = mod.lora_B[adapter].weight, "row"
+            keep = (~pruned).to(target.dtype).unsqueeze(1)           # (d_out, 1), broadcasts over rank
+            with torch.no_grad():
+                target[pruned] = 0
+        else:
+            pruned = (w.abs().sum(dim=0) == 0)
+            target, kind = mod.lora_A[adapter].weight, "col"
+            keep = (~pruned).to(target.dtype).unsqueeze(0)           # (1, d_in), broadcasts over rank
+            with torch.no_grad():
+                target[:, pruned] = 0
+        target.register_hook(lambda grad, keep=keep.to(target.device): grad * keep)
+        masks[name.replace("base_model.model.", "", 1)] = (kind, pruned.cpu())
+    n_pruned = sum(int(m.sum()) for _, m in masks.values())
+    logger.info(f"--mask_pruned_attention: masked {len(masks)} attention LoRA modules, {n_pruned} pruned channels in total.")
+    if n_pruned == 0:
+        logger.warning("No all-zero attention rows/columns found: the model has no pruned attention, so nothing was masked.")
+    return masks
+
+
+def verify_pruned_attention_zero(merged_model, masks: Dict[str, Tuple[str, torch.Tensor]]) -> int:
+    """Count pruned attention channels that are no longer exactly zero in the merged model (expected: 0)."""
+    modules = dict(merged_model.named_modules())
+    bad = 0
+    for name, (kind, pruned) in masks.items():
+        mod = modules.get(name)
+        if mod is None or not hasattr(mod, "weight"):
+            logger.warning(f"verify_pruned_attention_zero: module {name} not found in the merged model.")
+            continue
+        w = mod.weight.detach().cpu()
+        part = w[pruned] if kind == "row" else w[:, pruned]
+        bad += int((part != 0).sum())
+    if bad:
+        logger.warning(f"{bad} entries of pruned attention channels are non-zero after merging.")
+    else:
+        logger.info("Verified: every pruned attention row/column is still exactly zero in the merged model.")
+    return bad
 
 
 def main():
@@ -657,7 +750,10 @@ def main():
 
     # 3. Setup LoRA
     target_modules = [m.strip() for m in args.target_modules.split(",") if m.strip()]
-    logger.info(f"Applying LoRA to target modules: {target_modules}")
+    if args.mask_pruned_attention:
+        target_modules += [m for m in ("q_proj", "k_proj", "v_proj", "attn_out") if m not in target_modules]
+    logger.info(f"Applying LoRA to target modules: {target_modules}"
+                + (" + output head" if args.lora_output_head else " (output head excluded)"))
 
     if args.gradient_checkpointing:
         try:
@@ -676,7 +772,7 @@ def main():
     lora_config = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
-        target_modules=target_modules,
+        target_modules=lora_target_regex(target_modules, output_head=args.lora_output_head),
         lora_dropout=args.lora_dropout,
         bias="none",
         task_type=TaskType.CAUSAL_LM,
@@ -684,6 +780,7 @@ def main():
 
     model = get_peft_model(base_model, lora_config)
     model.print_trainable_parameters()
+    attn_masks = mask_pruned_attention_lora(model) if args.mask_pruned_attention else None
 
     # 4. Prepare Datasets & Loaders
     train_loader, val_loader = prepare_data_loaders(
@@ -825,6 +922,8 @@ def main():
         "lora_r": args.lora_r,
         "lora_alpha": args.lora_alpha,
         "target_modules": target_modules,
+        "lora_output_head": args.lora_output_head,
+        "mask_pruned_attention": args.mask_pruned_attention,
         "total_timesteps": args.total_timesteps,
         "final_val_loss": final_val["val_loss"],
         "final_val_perplexity": final_val["val_perplexity"],
@@ -839,6 +938,8 @@ def main():
         merged_dir = os.path.join(args.output_dir, "merged_model")
         logger.info(f"Merging LoRA weights into base model and saving to {merged_dir}...")
         merged_model = model.merge_and_unload()
+        if attn_masks is not None:
+            verify_pruned_attention_zero(merged_model, attn_masks)
         merged_model.save_pretrained(merged_dir)
         tokenizer.save_pretrained(merged_dir)
 
