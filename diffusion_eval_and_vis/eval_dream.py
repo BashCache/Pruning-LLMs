@@ -57,6 +57,7 @@ if PROJECT_ROOT not in sys.path:
 from data.calibration import _load_wikitext2, _load_c4  # noqa: E402
 from diffusion_eval_and_vis.diffusion_generate import truncate_at_stops  # noqa: E402
 from diffusion_eval_and_vis.lm_eval_utils import evaluate_tasks_each  # noqa: E402
+from utils.dream_utils import dream_compat_patches  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +95,7 @@ def load_dream_model_and_tokenizer(
         tokenizer.eos_token = "<|endoftext|>"
 
     logger.info(f"Loading Dream model from '{model_path}' ({dtype}) on {device} ...")
+    dream_compat_patches(model_path)          # no-op unless the checkpoint has per-layer MLP widths (shrunk model)
     model = AutoModel.from_pretrained(
         model_path,
         torch_dtype=torch_dtype,
@@ -535,13 +537,13 @@ def build_parser() -> argparse.ArgumentParser:
     ppl = p.add_argument_group("Perplexity")
     ppl.add_argument("--ppl_datasets", nargs="*", default=["wikitext2", "c4"], metavar="DS",
                      help="Perplexity datasets to evaluate. Leave empty or pass 'none' to skip.")
-    ppl.add_argument("--ppl_seq_len", type=int, default=512, metavar="L")
+    ppl.add_argument("--ppl_seq_len", type=int, default=1024, metavar="L")
     ppl.add_argument("--skip_ppl", action="store_true",
                      help="Skip the perplexity evaluation entirely (overrides --ppl_datasets).")
 
     lme = p.add_argument_group("lm-eval Tasks")
     lme.add_argument("--tasks", nargs="+", default=["arc_easy", "winogrande", "piqa", "arc_challenge",  "boolq"], metavar="TASK",
-                     help="Log-likelihood tasks, e.g. arc_easy arc_challenge piqa winogrande")
+                     help="e.g. arc_easy winogrande piqa arc_challenge hellaswag boolq gsm8k. Pass 'none' to skip.")
     lme.add_argument("--batch_size", type=int, default=16,
                      help="MC samples evaluated per forward pass (mc_num 128 with batch 16 by default)")
     lme.add_argument("--mc_num", type=int, default=128, help="MC iterations; must be divisible by batch_size")
@@ -597,7 +599,8 @@ def main(argv: Optional[List[str]] = None) -> dict:
         )
 
     # ── lm-eval tasks ─────────────────────────────────────────────────── #
-    if args.tasks:
+    clean_tasks = [t for t in args.tasks if t.lower() not in ("none", "null", "")] if args.tasks else []
+    if clean_tasks:
         lm = DreamLM(
             model=model, tokenizer=tokenizer, batch_size=args.batch_size, mc_num=args.mc_num,
             device=args.device, add_bos_token=not args.no_add_bos_token, max_length=args.max_length,
@@ -607,7 +610,7 @@ def main(argv: Optional[List[str]] = None) -> dict:
         )
         # one task at a time: each task's results are logged (and saved to --output_path) as soon as it finishes.
         # gsm8k keeps lm-eval's built-in 5 shots, every other task is zero-shot
-        evaluate_tasks_each(lm, args.tasks, limit=args.limit, output_path=args.output_path, results=results)
+        evaluate_tasks_each(lm, clean_tasks, limit=args.limit, output_path=args.output_path, results=results)
 
     print("\n" + "=" * 60)
     print("Evaluation Summary")
@@ -615,6 +618,7 @@ def main(argv: Optional[List[str]] = None) -> dict:
     print(f"  mc_num={args.mc_num}  batch_size={args.batch_size}  limit={args.limit}")
     for k, v in results.items():
         print(f"  {k:40s}: {v:.4f}")
+    print("=" * 60)
     return results
 
 
