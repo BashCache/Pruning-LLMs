@@ -8,7 +8,7 @@ validation, adapter checkpoints, optional merge), reusing its data loading, mask
 Dream-specific differences:
 - Logits are shifted by one position (position i-1 predicts token i), so the loss re-aligns them.
 - The first and last token are never masked (the same convention eval_dream.py scores with).
-- No LLaDA compat patches: pruned Dream checkpoints keep the original tensor shapes (weights are zeroed).
+- Physically shrunk checkpoints (per-layer `intermediate_sizes`) load via `dream_compat_patches`; zero-masked ones keep full shapes.
 - LoRA targets only Dream's MLP projections (gate/up/down_proj).
 """
 
@@ -28,6 +28,7 @@ from peft import LoraConfig, get_peft_model, TaskType
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # repo root, for `data` and `utils`
 from diffusion_eval_and_vis.eval_dream import DREAM_MASK_TOKEN_ID_DEFAULT  # noqa: E402
+from utils.dream_utils import dream_compat_patches  # noqa: E402
 from utils.finetune_llada_lora import (  # noqa: E402
     build_parser,
     lora_target_regex,
@@ -84,6 +85,7 @@ def main():
     load_kwargs: Dict[str, Any] = {"trust_remote_code": True, "device_map": {"": device}}
     # 'dtype' for transformers 5+, 'torch_dtype' for older versions
     load_kwargs["dtype" if int(transformers.__version__.split(".")[0]) >= 5 else "torch_dtype"] = dtype
+    dream_compat_patches(args.model_name_or_path)   # no-op unless the checkpoint has per-layer MLP widths (shrunk model)
     base_model = AutoModel.from_pretrained(args.model_name_or_path, **load_kwargs)
     base_model.config.use_cache = False
 

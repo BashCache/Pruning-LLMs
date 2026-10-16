@@ -70,9 +70,13 @@ from tqdm import tqdm
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
 from datasets import Dataset
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    _HAS_MATPLOTLIB = True
+except ImportError:
+    _HAS_MATPLOTLIB = False
 
 import lm_eval as _lm_eval_lib
 from lm_eval.api.instance import Instance
@@ -86,7 +90,8 @@ if PROJECT_ROOT not in sys.path:
 from config.base_config import SparsityConfig, SparsityScope, SparsityType
 from metrics.diffusion_pruning_score_store import PruningScoreStore
 from utils.pruning_utils import clone_raw_store, make_strategies, zero_cols, zero_rows
-from utils.sparsity import measure_sparsity
+from utils.dream_utils import save_shrunk_dream
+from utils.sparsity import measure_layer_sparsity, measure_model_sparsity, measure_sparsity
 from diffusion_eval_and_vis.lm_eval_utils import evaluate_tasks
 from data.calibration import _load_wikitext2, _load_c4
 
@@ -771,6 +776,9 @@ def _print_summary(results: Dict[str, Any], eval_datasets: List[str], lm_tasks: 
 
 def _plot_comparison(results: Dict[str, Any], output_path: str, eval_datasets: List[str], lm_tasks: List[str]) -> None:
     """Generate and save comparative bar charts of perplexity and downstream accuracy."""
+    if not _HAS_MATPLOTLIB:
+        logger.warning("  matplotlib not available – skipping plot.")
+        return
     strat_names = list(results.keys())
     if not strat_names:
         return
@@ -871,7 +879,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--add_bos_token", action="store_true", default=True,
                    help="Prepend BOS token (<|beginoftext|>) during evaluation (required by Dream).")
     p.add_argument("--save_model", action="store_true", default=False,
-                   help="Save pruned model checkpoint for each strategy.")
+                   help="Physically shrink (MLP channels only; attention stays full size with zeros) and save the "
+                        "pruned model checkpoint for each strategy.")
     p.add_argument("--skip_baseline_eval", action="store_true", default=False,
                    help="Skip baseline evaluation (0% sparsity).")
     return p.parse_args()
@@ -1087,13 +1096,34 @@ def main() -> None:
             )
         prune_time = time.time() - t0_prune
         actual_sparsity = measure_sparsity(model)
+        layer_sp = measure_layer_sparsity(model)
+        model_sp = measure_model_sparsity(model)
         logger.info(f"    Pruned. Actual global sparsity: {actual_sparsity * 100:.2f}% ({len(resolved_sp)} layers)")
+        logger.info(
+            f"    Model sparsity: {model_sp['overall_sparsity']:.2%} of all {model_sp['total_params'] / 1e9:.2f}B params "
+            f"(incl. embeddings) | {model_sp['sparsity_excl_embeddings']:.2%} excl. embeddings | "
+            f"{model_sp['sparsity_excl_embeddings_and_head']:.2%} excl. embeddings + lm_head  |  "
+            + "  ".join(f"{k}: {v['sparsity']:.1%} of {v['params'] / 1e9:.2f}B"
+                        for k, v in model_sp["categories"].items())
+        )
+
+        if args.save_model:
+            save_path = os.path.join(args.output_dir, f"model_{strat_name}")
+            save_shrunk_dream(model, tokenizer, save_path)
+            logger.info(f"    Saved shrunk pruned model to {save_path}")
 
         # C. Evaluate
         eval_metrics = _run_eval(model)
         comparison_results[strat_name] = {
             **eval_metrics,
             "actual_sparsity": actual_sparsity,
+            "overall_model_sparsity": model_sp["overall_sparsity"],
+            "model_sparsity_excl_embeddings": model_sp["sparsity_excl_embeddings"],
+            "model_sparsity_excl_embeddings_and_head": model_sp["sparsity_excl_embeddings_and_head"],
+            "sparsity_breakdown": model_sp["categories"],
+            "total_params": model_sp["total_params"],
+            "target_layer_sparsity": {ln: round(sp, 6) for ln, sp in resolved_sp.items()},
+            "layer_sparsity": {ln: round(sp, 6) for ln, sp in layer_sp.items() if sp > 0.0},
             "aggregation_time": agg_time,
             "pruning_time": prune_time,
         }
@@ -1101,10 +1131,8 @@ def main() -> None:
         # D. Save Checkpoint (Optional)
         if args.save_model:
             save_path = os.path.join(args.output_dir, f"model_{strat_name}")
-            os.makedirs(save_path, exist_ok=True)
-            model.save_pretrained(save_path)
-            tokenizer.save_pretrained(save_path)
-            logger.info(f"    Saved pruned model to {save_path}")
+            save_shrunk_dream(model, tokenizer, save_path)
+            logger.info(f"    Saved shrunk pruned model to {save_path}")
 
         # E. Restore Clean Weights
         logger.info("    Restoring clean weights for next strategy …")

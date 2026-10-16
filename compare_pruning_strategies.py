@@ -45,6 +45,14 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    _HAS_MATPLOTLIB = True
+except ImportError:
+    _HAS_MATPLOTLIB = False
+
 from safetensors.torch import save_file
 
 from lm_eval.api.model import LM as _LM_base

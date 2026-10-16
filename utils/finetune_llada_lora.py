@@ -45,6 +45,7 @@ from safetensors import safe_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # repo root, for `data`
 from data.diffusion_calibration import diffusion_loss  # noqa: E402
+from utils.model_utils import sanitize_auto_map  # noqa: E402
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
@@ -595,28 +596,8 @@ def parse_args():
     return build_parser().parse_args()
 
 
-def sanitize_auto_map(model_dir: str) -> None:
-    """Fix auto_map in a saved config.json to prevent a dynamic-module namespace mismatch on reload."""
-    cfg_path = os.path.join(model_dir, "config.json")
-    if os.path.isfile(cfg_path):
-        try:
-            with open(cfg_path, "r") as f:
-                cfg_dict = json.load(f)
-            auto_map = cfg_dict.get("auto_map", {})
-            if isinstance(auto_map, dict):
-                auto_cfg = auto_map.get("AutoConfig", "")
-                auto_model = auto_map.get("AutoModelForCausalLM") or auto_map.get("AutoModel", "")
-                if "--" in auto_model and "--" not in auto_cfg:
-                    repo_prefix = auto_model.split("--")[0]
-                    cfg_dict["auto_map"]["AutoConfig"] = f"{repo_prefix}--{auto_cfg}"
-                    with open(cfg_path, "w") as f:
-                        json.dump(cfg_dict, f, indent=2)
-        except Exception as exc:
-            logger.warning(f"Could not sanitize auto_map in {cfg_path}: {exc}")
-
-
-# Output heads: LLaDA `model.transformer.ff_out` (same short name as the block MLP output), Dream / HF `lm_head`.
-_OUTPUT_HEAD_REGEX = r"(?:.*\.)?transformer\.ff_out|(?:.*\.)?lm_head"
+# Output head outside the blocks: LLaDA `transformer.ff_out`, Dream `lm_head`
+_OUTPUT_HEAD_REGEX = r".*(?:transformer\.ff_out|lm_head)"
 
 
 def lora_target_regex(names: List[str], output_head: bool = False) -> str:
