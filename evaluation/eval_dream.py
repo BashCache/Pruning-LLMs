@@ -11,22 +11,6 @@ Dream differences handled here
 3. Continuous-time forward process: t in [0, 1] stratified over the MC batch, p_mask = (1 - eps) t + eps,
    per-token Bernoulli masking, BOS and EOS never masked.
 4. Multiple-choice scoring: Monte Carlo ELBO of the continuation only ("ftb"), weighted by 1 / p_mask.
-
-Reports
--------
-* perplexity on WikiText-2 (test) and C4 (validation shard): ALL test sequences, same MC estimator as scoring;
-* zero-shot lm-eval accuracy (zero-shot only: there is no few-shot option) for log-likelihood tasks;
-* generation tasks (gsm8k, run with lm-eval's built-in 5 shots; all other tasks are zero-shot): --tasks gsm8k
-  with --steps / --gen_length; reported as
-  exact_match_strict_match_gsm8k and exact_match_flexible_extract_gsm8k (acc_gsm8k = strict-match).
-
-Standard Monte Carlo setting, shared with eval_diffusion.py: --mc_num 128 --batch_size 32.  Results are only
-paired between runs with the same pair.  lm-eval re-seeds torch to 1234 at the start of every evaluation.
-
-Example
--------
-python diffusion_eval_and_vis/eval_dream.py --model Dream-org/Dream-v0-Base-7B \\
-    --ppl_datasets wikitext2 c4 --tasks arc_easy arc_challenge piqa winogrande --output_path dream_eval.json
 """
 
 import argparse
@@ -45,6 +29,7 @@ import torch.nn.functional as F
 from datasets import Dataset
 from tqdm import tqdm
 from transformers import AutoModel, AutoTokenizer
+from peft import PeftModel
 
 import lm_eval
 from lm_eval.api.instance import Instance
@@ -54,9 +39,9 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from data.calibration import _load_wikitext2, _load_c4  # noqa: E402
-from diffusion_eval_and_vis.diffusion_generate import truncate_at_stops  # noqa: E402
-from diffusion_eval_and_vis.lm_eval_utils import evaluate_tasks_each  # noqa: E402
+from data.diffusion_calibration import _load_wikitext2, _load_c4  # noqa: E402
+from evaluation.diffusion_generate import truncate_at_stops  # noqa: E402
+from evaluation.lm_eval_utils import evaluate_tasks_each  # noqa: E402
 from utils.dream_utils import dream_compat_patches  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -67,7 +52,7 @@ DREAM_EOS_TOKEN_ID_DEFAULT  = 151643
 
 
 # ======================================================================== #
-#  Dream Model & Tokenizer Loader                                          #
+#  Dream Model & Tokenizer Loader                                                                                              #
 # ======================================================================== #
 
 def load_dream_model_and_tokenizer(
@@ -95,7 +80,7 @@ def load_dream_model_and_tokenizer(
         tokenizer.eos_token = "<|endoftext|>"
 
     logger.info(f"Loading Dream model from '{model_path}' ({dtype}) on {device} ...")
-    dream_compat_patches(model_path)          # no-op unless the checkpoint has per-layer MLP widths (shrunk model)
+    dream_compat_patches(model_path) 
     model = AutoModel.from_pretrained(
         model_path,
         torch_dtype=torch_dtype,
@@ -117,7 +102,7 @@ def load_dream_model_and_tokenizer(
 
 
 # ======================================================================== #
-#  Dream lm-eval Adapter (Accurate Log-Likelihood Scoring)                  #
+#  Dream lm-eval Adapter (Accurate Log-Likelihood Scoring)                                          #
 # ======================================================================== #
 
 class DreamLM(_LM_base):
@@ -139,7 +124,7 @@ class DreamLM(_LM_base):
         nll_type: str = "mc",
         log_type: str = "ftb",
         sampling_eps: float = 1e-3,
-        classifier_free_guidance: float = 1.5,      # Dream's scale s = LLaDA cfg + 1: 1.5 is LLaDA's cfg 0.5; <= 1.0 is off
+        classifier_free_guidance: float = 1.5, 
         diffusion_steps: int = 128,
         gen_length: int = 256,
         gen_alg: str = "entropy",
@@ -365,7 +350,7 @@ class DreamLM(_LM_base):
                 context = (self.tokenizer.bos_token or "<|beginoftext|>") + context
             ids = self.tokenizer(context, return_tensors="pt").input_ids
             budget = self.max_length - self.gen_length
-            if ids.shape[1] > budget:                       # keep the end of a long prompt
+            if ids.shape[1] > budget:  
                 ids = ids[:, -budget:]
             ids = ids.to(self.device)
 
@@ -382,7 +367,7 @@ class DreamLM(_LM_base):
             )
             seq = res.sequences if hasattr(res, "sequences") else res
             gen = seq[0][ids.shape[1]:].tolist()
-            if eos_id in gen:                               # Dream pads the tail with EOS
+            if eos_id in gen:  
                 gen = gen[: gen.index(eos_id)]
             text = self.tokenizer.decode(gen, skip_special_tokens=True)
             out.append(truncate_at_stops(text, until))
@@ -408,7 +393,7 @@ def _wrap_dream_for_lm_eval(
 
 
 # ======================================================================== #
-#  Dream Perplexity Evaluation (Continuous Diffusion ELBO)                 #
+#  Dream Perplexity Evaluation (Continuous Diffusion ELBO)                                        #
 # ======================================================================== #
 
 def evaluate_perplexity_dream(
@@ -458,19 +443,18 @@ def evaluate_perplexity_dream(
     with torch.no_grad():
         for i in tqdm(range(nsamples), desc=f"PPL/{dataset}", leave=False):
             chunk = test_ids[:, i * content_len : (i + 1) * content_len].to(device)
-            # Prepend BOS and append EOS
             seq = torch.cat([
                 torch.tensor([[bos_id]], device=device),
                 chunk,
                 torch.tensor([[eos_id]], device=device),
-            ], dim=1)  # shape (1, seq_len)
+            ], dim=1)
 
             L = seq.shape[1]
             mc_nll_sum = 0.0
             num_batches = max(1, mc_num // mc_batch_size)
 
             for _ in range(num_batches):
-                batch = seq.repeat(mc_batch_size, 1)  # (B, L)
+                batch = seq.repeat(mc_batch_size, 1)
                 b = mc_batch_size
 
                 u0 = torch.rand(1, device=device, dtype=torch.float32)
@@ -494,7 +478,6 @@ def evaluate_perplexity_dream(
                     ce_loss = F.cross_entropy(
                         logits[mask_indices], batch[mask_indices], reduction="none"
                     ) / p_mask[mask_indices]
-                    # Average per content token across batch
                     batch_nll = ce_loss.sum().item() / (b * content_len)
                 else:
                     batch_nll = 0.0
@@ -512,7 +495,7 @@ def evaluate_perplexity_dream(
 
 
 # ======================================================================== #
-#  CLI                                                                                                                                                      #
+#  CLI                                                                                                                                                       #
 # ======================================================================== #
 
 def set_seed(seed: int) -> None:
@@ -537,13 +520,13 @@ def build_parser() -> argparse.ArgumentParser:
     ppl = p.add_argument_group("Perplexity")
     ppl.add_argument("--ppl_datasets", nargs="*", default=["wikitext2", "c4"], metavar="DS",
                      help="Perplexity datasets to evaluate. Leave empty or pass 'none' to skip.")
-    ppl.add_argument("--ppl_seq_len", type=int, default=1024, metavar="L")
+    ppl.add_argument("--ppl_seq_len", type=int, default=512, metavar="L")
     ppl.add_argument("--skip_ppl", action="store_true",
                      help="Skip the perplexity evaluation entirely (overrides --ppl_datasets).")
 
     lme = p.add_argument_group("lm-eval Tasks")
     lme.add_argument("--tasks", nargs="+", default=["arc_easy", "winogrande", "piqa", "arc_challenge",  "boolq"], metavar="TASK",
-                     help="e.g. arc_easy winogrande piqa arc_challenge hellaswag boolq gsm8k. Pass 'none' to skip.")
+                     help="Log-likelihood tasks, e.g. arc_easy arc_challenge piqa winogrande")
     lme.add_argument("--batch_size", type=int, default=16,
                      help="MC samples evaluated per forward pass (mc_num 128 with batch 16 by default)")
     lme.add_argument("--mc_num", type=int, default=128, help="MC iterations; must be divisible by batch_size")
@@ -585,7 +568,6 @@ def main(argv: Optional[List[str]] = None) -> dict:
 
     model, tokenizer = load_dream_model_and_tokenizer(args.model, dtype=args.dtype, device=args.device)
     if args.peft_model:
-        from peft import PeftModel
         logger.info(f"Loading PEFT adapter from {args.peft_model}")
         model = PeftModel.from_pretrained(model, args.peft_model)
         model.eval()
@@ -599,8 +581,7 @@ def main(argv: Optional[List[str]] = None) -> dict:
         )
 
     # ── lm-eval tasks ─────────────────────────────────────────────────── #
-    clean_tasks = [t for t in args.tasks if t.lower() not in ("none", "null", "")] if args.tasks else []
-    if clean_tasks:
+    if args.tasks:
         lm = DreamLM(
             model=model, tokenizer=tokenizer, batch_size=args.batch_size, mc_num=args.mc_num,
             device=args.device, add_bos_token=not args.no_add_bos_token, max_length=args.max_length,
@@ -608,9 +589,7 @@ def main(argv: Optional[List[str]] = None) -> dict:
             classifier_free_guidance=args.cfg, diffusion_steps=args.steps, gen_length=args.gen_length,
             gen_alg=args.gen_alg,
         )
-        # one task at a time: each task's results are logged (and saved to --output_path) as soon as it finishes.
-        # gsm8k keeps lm-eval's built-in 5 shots, every other task is zero-shot
-        evaluate_tasks_each(lm, clean_tasks, limit=args.limit, output_path=args.output_path, results=results)
+        evaluate_tasks_each(lm, args.tasks, limit=args.limit, output_path=args.output_path, results=results)
 
     print("\n" + "=" * 60)
     print("Evaluation Summary")
@@ -618,7 +597,6 @@ def main(argv: Optional[List[str]] = None) -> dict:
     print(f"  mc_num={args.mc_num}  batch_size={args.batch_size}  limit={args.limit}")
     for k, v in results.items():
         print(f"  {k:40s}: {v:.4f}")
-    print("=" * 60)
     return results
 
 

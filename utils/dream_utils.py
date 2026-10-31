@@ -1,13 +1,3 @@
-"""
-Physically shrinking Dream checkpoints after MLP-channel pruning, and loading them back.
-
-Structured pruning here zeroes MLP channels (rows of gate_proj/up_proj, columns of down_proj).  `save_shrunk_dream`
-removes those channels from the saved weights and records every layer's width in config.json (`intermediate_sizes`).
-Dream's modeling code builds all MLPs from one global `intermediate_size`, so `dream_compat_patches` must run before
-`from_pretrained` for such a checkpoint (it is a no-op otherwise).  Attention is not shrunk: pruned attention channels
-stay as zeros in full-size tensors.
-"""
-
 import json
 import logging
 import os
@@ -26,7 +16,6 @@ logger = logging.getLogger(__name__)
 
 
 def dream_compat_patches(model_path: str) -> None:
-    """Let Dream's decoder layers take their MLP width from config.intermediate_sizes (one entry per layer)."""
     cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
     if not getattr(cfg, "intermediate_sizes", None):
         return
@@ -53,14 +42,9 @@ def dream_compat_patches(model_path: str) -> None:
 
 
 def _point_auto_map_at_source_repo(output_dir: str, source: str) -> None:
-    """
-    The shrunk folder holds no modeling code, so its config's auto_map must name the Hub repo the code lives in
-    ("<repo>--modeling_dream.DreamModel").  Some transformers versions leave the names bare when saving a config that was
-    loaded from the Hub, which would make the folder unloadable, so add the prefix here.
-    """
     cfg_path = os.path.join(output_dir, "config.json")
     if not source or os.path.exists(source) or not os.path.isfile(cfg_path):
-        return                                     # a local source already carries whatever prefix it needs
+        return 
     with open(cfg_path) as f:
         cfg = json.load(f)
     auto_map = cfg.get("auto_map")
@@ -99,7 +83,6 @@ def save_shrunk_dream(model: nn.Module, tokenizer, output_dir: str) -> List[int]
                 w = w[:, idx]
         new_state[key] = w.detach().cpu().contiguous()
 
-    # config / tokenizer / generation config only; the weights below are written once, already shrunk
     old = (getattr(model.config, "intermediate_size", None), getattr(model.config, "intermediate_sizes", None))
     model.config.intermediate_size, model.config.intermediate_sizes = max(sizes), sizes
     try:
@@ -114,7 +97,7 @@ def save_shrunk_dream(model: nn.Module, tokenizer, output_dir: str) -> List[int]
     _point_auto_map_at_source_repo(output_dir, getattr(model.config, "_name_or_path", None))
     sanitize_auto_map(output_dir)
 
-    for fname in os.listdir(output_dir):                       # stale shards from an earlier save
+    for fname in os.listdir(output_dir):
         if (fname.startswith("model") and fname.endswith(".safetensors")) or fname in (
                 "model.safetensors.index.json", "pytorch_model.bin", "pytorch_model.bin.index.json"):
             os.remove(os.path.join(output_dir, fname))

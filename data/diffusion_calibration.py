@@ -11,13 +11,6 @@ predict the original tokens at the masked positions.
 Masking ratio
 ─────────────
 r(t) = t / T  (the linear schedule, as in LLaDA)
-
-The masking ratio is the discrete analogue of the noise level α̅(t)
-in continuous diffusion.
-
-Timestep schedules
-──────────────────
-Same as before: uniform / log / quadratic over {1, …, T}.
 """
 
 import logging
@@ -33,7 +26,7 @@ from torch.utils.data import DataLoader, Dataset
 logger = logging.getLogger(__name__)
 
 # ======================================================================== #
-#  Timestep schedule                                                         #
+#  Timestep schedule                                                                                                                        #
 # ======================================================================== #
 
 def get_timestep_schedule(
@@ -48,7 +41,7 @@ def get_timestep_schedule(
     ----------
     total_timesteps : T in the diffusion process (e.g. 1000)
     num_timesteps   : how many timesteps to sample for calibration
-    strategy        : 'uniform' | 'log' | 'quadratic'
+    strategy        : 'uniform' | 'log' 
 
     Returns
     -------
@@ -68,13 +61,6 @@ def get_timestep_schedule(
         ]
         ts = sorted(set(max(1, t) for t in ts))[:n]
 
-    elif strategy == "quadratic":
-        ts = [
-            int(round((i / max(n - 1, 1)) ** 2 * T))
-            for i in range(n)
-        ]
-        ts = sorted(set(max(1, t) for t in ts))[:n]
-
     else:
         raise ValueError(
             f"Unknown timestep strategy '{strategy}'. "
@@ -86,7 +72,7 @@ def get_timestep_schedule(
 
 
 # ======================================================================== #
-#  Masking ratio schedule                                                    #
+#  Masking ratio schedule                                                                                                              #
 # ======================================================================== #
 
 def masking_ratio(
@@ -103,7 +89,7 @@ def masking_ratio(
 
 
 # ======================================================================== #
-#  Token masking                                                             #
+#  Token masking                                                                                                                                  #
 # ======================================================================== #
 
 def diffusion_loss(model, noisy_ids: torch.Tensor, clean_ids: torch.Tensor, mask: Optional[torch.Tensor] = None,
@@ -127,7 +113,7 @@ def diffusion_loss(model, noisy_ids: torch.Tensor, clean_ids: torch.Tensor, mask
 
 
 def mask_tokens(
-    input_ids       : torch.Tensor,    # (B, L)
+    input_ids       : torch.Tensor, 
     mask_token_id   : int,
     t               : int,
     total_timesteps : int  = 1000,
@@ -145,7 +131,7 @@ def mask_tokens(
         device   = input_ids.device,
         generator= generator,
     )
-    mask       = rand < r                               # (B, L)  bool
+    mask       = rand < r                               
     masked_ids = input_ids.clone()
     masked_ids[mask] = mask_token_id
 
@@ -154,7 +140,6 @@ def mask_tokens(
 class TokenizerWrapper:
     def __init__(self, input_ids):
         self.input_ids = input_ids
-
 
 class TokenDataset(Dataset):
     def __init__(self, samples: List[Any]):
@@ -177,12 +162,9 @@ class TokenDataset(Dataset):
             "labels"   : ids,
         }
 
-
 TokenizedDataset = TokenDataset
 
-
 def _load_wikitext2(num_samples: int, seq_len: int, tokenizer, seed: int):
-    # Load train and test datasets
     traindata = load_dataset('Salesforce/wikitext', 'wikitext-2-raw-v1', split='train')
     testdata = load_dataset('Salesforce/wikitext', 'wikitext-2-raw-v1', split='test')
 
@@ -215,7 +197,6 @@ def _load_wikitext2(num_samples: int, seq_len: int, tokenizer, seed: int):
 
 
 def _load_c4(num_samples: int, seq_len: int, tokenizer, seed: int):
-    # Stream train and validation datasets to prevent OOM
     rng = random.Random(seed)
     trainloader = []
     
@@ -262,14 +243,13 @@ def _load_c4(num_samples: int, seq_len: int, tokenizer, seed: int):
 
 
 # ======================================================================== #
-#  Registry                                                                  #
+#  Registry                                                                                                                                            #
 # ======================================================================== #
 
 _LOADERS = {
     "c4"          : _load_c4,
     "wikitext2"   : _load_wikitext2
 }
-
 
 def get_diffusion_calibration_loader(
     dataset_name : str       = "c4",
@@ -303,41 +283,18 @@ def get_diffusion_calibration_loader(
         shuffle    = False,
     )
 
-
-def get_eval_samples(
-    dataset_name : str,
-    seq_len      : int,
-    tokenizer,
-    seed         : int = 42,
-    n            : int = 64,
-) -> List[torch.Tensor]:
-    """Return test-split token tensors for perplexity evaluation."""
-    loader_fn = _LOADERS.get(dataset_name)
-    if loader_fn is None:
-        raise ValueError(
-            f"Unknown dataset '{dataset_name}'. "
-            f"Available: {list(_LOADERS.keys())}"
-        )
-    _, test = loader_fn(n, seq_len, tokenizer, seed)
-    return test
-
-
 def get_mask_token_id(tokenizer) -> int:
     """
     Resolve the [MASK] token id from any tokenizer.
-
-    LLaDA uses a dedicated mask token.  Falls back to common alternatives.
     """
-    # LLaDA / MDM style
     for attr in ["mask_token_id", "mask_token"]:
         val = getattr(tokenizer, attr, None)
         if val is not None:
-            if hasattr(val, "id"):          # tokenizer.mask_token is a string
+            if hasattr(val, "id"): 
                 return val.id
             if isinstance(val, int):
                 return val
 
-    # Try vocab lookup
     for candidate in ["[MASK]", "<mask>", "<MASK>"]:
         tid = tokenizer.convert_tokens_to_ids(candidate)
         if tid != tokenizer.unk_token_id:

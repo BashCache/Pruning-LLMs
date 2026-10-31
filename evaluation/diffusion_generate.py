@@ -65,7 +65,7 @@ def llada_generate(
     prompt_index = x != mask_id
 
     for nb in range(num_blocks):
-        hi = (nb + 1) * block_length                       # end of this block, relative to the answer region
+        hi = (nb + 1) * block_length                        
         block_mask = x[:, P + nb * block_length: P + hi] == mask_id
         num_transfer = get_num_transfer_tokens(block_mask, steps_per_block)
 
@@ -80,14 +80,14 @@ def llada_generate(
             else:
                 logits = model(x).logits
 
-            gen_logits = logits[:, P:]                     # prompt positions are never rewritten
+            gen_logits = logits[:, P:]                    
             x0 = torch.argmax(add_gumbel_noise(gen_logits, temperature), dim=-1)
             if remasking == "low_confidence":
                 p = F.softmax(gen_logits.float(), dim=-1)
                 x0_p = torch.gather(p, dim=-1, index=x0.unsqueeze(-1)).squeeze(-1)
             else:
                 x0_p = torch.rand(x0.shape, device=x0.device)
-            x0_p[:, hi:] = NEG_INF                         # nothing beyond the current block is committed
+            x0_p[:, hi:] = NEG_INF                        
 
             gen_x = x[:, P:]
             gen_mask = mask_index[:, P:]
@@ -100,7 +100,7 @@ def llada_generate(
                 if k > 0:
                     _, select = torch.topk(confidence[j], k=k)
                     transfer[j, select] = True
-            gen_x[transfer] = x0[transfer]                 # gen_x is a view of x
+            gen_x[transfer] = x0[transfer] 
     return x
 
 

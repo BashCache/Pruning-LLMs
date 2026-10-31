@@ -1,22 +1,27 @@
-# run_diffusion.py
+# collect_calibration_diffusion_llada.py
 
 """
-Entry point for the Kronecker-OBD structural pruning pipeline
-targeting discrete diffusion language models (LLaDA and compatible).
+K-FAC statistics collection and scoring for discrete diffusion language
+models (LLaDA and compatible).
+
+Runs the calibration pass over the diffusion timestep schedule, collects the
+per-timestep K-FAC statistics (activations A and gradients G) for every
+prunable Linear layer, then computes and stores the pruning scores for the
+selected method.  Pruning and evaluation are done afterwards from the stored
+statistics / scores (see compare_pruning_strategies.py).
 
 Example
 -------
 # Minimal run
-python run_diffusion.py \
+python collect_calibration_diffusion_llada.py \
     --model  GSAI-ML/LLaDA-8B-Instruct \
     --output_dir ./llada_pruned
 
 # Full control
-python run_diffusion.py \
+python collect_calibration_diffusion_llada.py \
     --model              GSAI-ML/LLaDA-8B-Instruct \
-    --output_dir         ./llada_pruned \
-    --sparsity           0.3 \
-    --sparsity_type      structured \
+    --output_dir         ./llada_kfac \
+    --method             kfac_obd_diffusion \
     --cal_dataset        c4 \
     --cal_samples        128 \
     --cal_batch_size     4 \
@@ -28,8 +33,8 @@ python run_diffusion.py \
     --alpha_min          0.0 \
     --alpha_max          1.0 \
     --damp               1e-3 \
-    --score_dir          ./llada_scores \
-    --eval_datasets      wikitext2 c4 \
+    --kfac_save_path     ./llada_kfac/kfac_store_diag.pt \
+    --score_dir          ./llada_kfac/scores \
     --seed               42 \
     --log_level          INFO
 """
@@ -39,7 +44,6 @@ import logging
 import os
 import random
 import sys
-from typing import List, Optional
 
 import numpy as np
 import torch
@@ -50,21 +54,9 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 # ── project imports ────────────────────────────────────────────────────── #
-from config.base_config import (
-    CalibrationConfig,
-    EvalConfig,
-    PruningConfig,
-    SparsityConfig,
-    SparsityScope,
-    SparsityType,
-)
+from config.base_config import CalibrationConfig, PruningConfig, SparsityConfig
 from core.registry import registry
 from data.diffusion_calibration import get_diffusion_calibration_loader
-from data.evaluation import Evaluator
-from export.serializer import Serializer
-from metrics.efficiency import EfficiencyMetrics
-from metrics.sparsity import SparsityMetrics
-from strategies import get_strategy
 from utils.logging_utils import setup_logging
 from utils.model_utils import load_llada_model_and_tokenizer
 
@@ -74,7 +66,6 @@ import methods  # noqa: F401
 logger = logging.getLogger(__name__)
 
 
-
 # ======================================================================== #
 #  CLI                                                                       #
 # ======================================================================== #
@@ -82,8 +73,8 @@ logger = logging.getLogger(__name__)
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
-            "Kronecker-OBD structural pruning for discrete diffusion "
-            "language models (LLaDA)."
+            "Collect per-timestep K-FAC statistics (activations and gradients) "
+            "and compute pruning scores for discrete diffusion language models (LLaDA)."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -101,7 +92,7 @@ def parse_args() -> argparse.Namespace:
         default="kfac_obd_diffusion",
         choices=["kfac_obd_diffusion", "kfac_obd_trajectory", "kfac_obs_diffusion", "kfac_obd_iterative"],
         help=(
-            "Pruning method to use. "
+            "Scoring/pruning method to use. "
             "'kfac_obd_diffusion' = independent noise sampling (teacher forcing); "
             "'kfac_obd_trajectory' = inference-trajectory-following collection; "
             "'kfac_obs_diffusion' = full Kronecker-factored OBS with weight reconstruction; "
@@ -110,14 +101,14 @@ def parse_args() -> argparse.Namespace:
     )
     model_g.add_argument(
         "--output_dir",
-        default="./diffusion_pruned",
-        help="Directory where pruned model and results are saved.",
+        default="./diffusion_kfac",
+        help="Directory where the K-FAC store and scores are saved.",
     )
     model_g.add_argument(
         "--device",
         default="cuda",
         choices=["cuda", "cpu"],
-        help="Device to run pruning on.",
+        help="Device to run collection on.",
     )
     model_g.add_argument(
         "--dtype",
@@ -130,58 +121,6 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         default=True,
         help="Pass trust_remote_code=True to from_pretrained().",
-    )
-
-    # ── Sparsity ──────────────────────────────────────────────────────── #
-    sparse_g = p.add_argument_group("Sparsity")
-    sparse_g.add_argument(
-        "--sparsity",
-        type=float,
-        default=0.3,
-        metavar="RATIO",
-        help="Target pruning ratio, e.g. 0.3 = remove 30 %% of rows.",
-    )
-    sparse_g.add_argument(
-        "--sparsity_type",
-        default="structured",
-        choices=["structured", "unstructured", "semi_structured"],
-        help=(
-            "Pruning granularity.  'structured' is recommended for "
-            "diffusion models (removes entire rows / neurons)."
-        ),
-    )
-    sparse_g.add_argument(
-        "--sparsity_scope",
-        default="global",
-        choices=["global", "local", "layerwise_custom"],
-    )
-    sparse_g.add_argument(
-        "--structured_dim",
-        type=int,
-        default=0,
-        choices=[0, 1, -1],
-        help=(
-            "Dimension to prune: 0 = rows (output neurons), "
-            "1 = columns (input neurons), -1 = both (joint 2D structured)."
-        ),
-    )
-    sparse_g.add_argument(
-        "--num_rounds",
-        type=int,
-        default=1,
-        help="Number of iterative pruning rounds (default: 1 for single-shot, >1 for iterative).",
-    )
-    sparse_g.add_argument(
-        "--n",
-        type=int,
-        default=2,
-        help="N for N:M semi-structured sparsity.",
-    )
-    sparse_g.add_argument(
-        "--m",
-        type=int,
-        default=4,
-        help="M for N:M semi-structured sparsity.",
     )
 
     # ── Calibration data ──────────────────────────────────────────────── #
@@ -278,11 +217,6 @@ def parse_args() -> argparse.Namespace:
         default=0.5,
         help="Lambda scaling factor for mean_plus_std / mean_minus_std hybrid aggregation.",
     )
-    diff_g.add_argument(
-        "--no_reconstruct",
-        action="store_true",
-        help="For KFAC-OBS: disable weight reconstruction update Delta W.",
-    )
 
     # ── K-FAC ─────────────────────────────────────────────────────────── #
     kfac_g = p.add_argument_group("K-FAC")
@@ -303,6 +237,18 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
+    # ── Score storage ────────────────────────────────────────────────── #
+    score_g = p.add_argument_group("Score storage")
+    score_g.add_argument(
+        "--score_dir",
+        default=None,
+        metavar="DIR",
+        help=(
+            "Directory where scores are saved.  "
+            "Defaults to <output_dir>/scores."
+        ),
+    )
+
     # ── Layer selection ───────────────────────────────────────────────── #
     layer_g = p.add_argument_group("Layer selection")
     layer_g.add_argument(
@@ -311,8 +257,8 @@ def parse_args() -> argparse.Namespace:
         default=[],
         metavar="NAME",
         help=(
-            "Substring patterns of layer names to prune.  "
-            "Empty = prune all Linear layers."
+            "Substring patterns of layer names to collect statistics for.  "
+            "Empty = all Linear layers."
         ),
     )
     layer_g.add_argument(
@@ -320,59 +266,36 @@ def parse_args() -> argparse.Namespace:
         nargs="*",
         default=[],
         metavar="NAME",
-        help="Substring patterns of layer names to SKIP (never prune).",
+        help="Substring patterns of layer names to SKIP.",
     )
 
-    # ── Score storage ────────────────────────────────────────────────── #
-    score_g = p.add_argument_group("Score storage")
-    score_g.add_argument(
-        "--score_dir",
-        default=None,
-        metavar="DIR",
+    # ── Iterative pruning (kfac_obd_iterative only) ────────────────────── #
+    iter_g = p.add_argument_group("Iterative pruning (kfac_obd_iterative)")
+    iter_g.add_argument(
+        "--num_rounds",
+        type=int,
+        default=1,
         help=(
-            "Directory where OBD scores are saved.  "
-            "Defaults to <output_dir>/scores."
+            "Number of iterative pruning rounds.  >1 selects "
+            "kfac_obd_iterative automatically."
         ),
     )
-
-    # ── Evaluation ────────────────────────────────────────────────────── #
-    eval_g = p.add_argument_group("Evaluation")
-    eval_g.add_argument(
-        "--eval_datasets",
-        nargs="+",
-        default=["wikitext2", "c4"],
-        metavar="DS",
-        help="Datasets on which perplexity is measured.",
+    iter_g.add_argument(
+        "--sparsity",
+        type=float,
+        default=0.3,
+        metavar="RATIO",
+        help="Final target pruning ratio reached after all rounds.",
     )
-    eval_g.add_argument(
-        "--eval_tasks",
-        nargs="*",
-        default=["arc_easy", "winogrande", "piqa", "arc_challenge", "hellaswag", "boolq", "gsm8k"],
-        metavar="TASK",
-        help=(
-            "lm-evaluation-harness task names for downstream accuracy "
-            "(e.g. arc_easy winogrande piqa arc_challenge hellaswag boolq gsm8k). "
-            "Leave empty or pass 'none' to skip."
-        ),
-    )
-    eval_g.add_argument(
-        "--eval_seq_len",
-        type=int,
-        default=128,
-        metavar="L",
-        help="Sequence length used during perplexity evaluation.",
-    )
-    eval_g.add_argument(
-        "--eval_batch_size",
-        type=int,
-        default=4,
+    iter_g.add_argument(
+        "--no_save",
+        action="store_true",
+        help="Do not save the iteratively pruned model to disk.",
     )
 
     # ── Misc ──────────────────────────────────────────────────────────── #
     misc_g = p.add_argument_group("Misc")
     misc_g.add_argument("--seed",      type=int,  default=42)
-    misc_g.add_argument("--no_save",   action="store_true",
-                        help="Do not save the pruned model to disk.")
     misc_g.add_argument("--log_level", default="INFO",
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     misc_g.add_argument("--log_file",  default=None,
@@ -383,29 +306,17 @@ def parse_args() -> argparse.Namespace:
 
 
 # ======================================================================== #
-#  Config builder                                                            #
+#  Config builder                                                                                                                               #
 # ======================================================================== #
 
 def build_config(args: argparse.Namespace) -> PruningConfig:
     """
-    Translate CLI arguments into the PruningConfig the pruner reads.
+    Translate CLI arguments into the PruningConfig the collector reads.
     """
-    # ── score_dir default ─────────────────────────────────────────────── #
-    score_dir: Optional[str] = args.score_dir
-    if score_dir is None:
-        score_dir = os.path.join(args.output_dir, "scores")
-
-    # ── method_kwargs (everything LLaDA-specific) ─────────────────────── #
-
-    # Resolve default save paths relative to output_dir
-    kfac_save_path = args.kfac_save_path
-    if kfac_save_path is None:
-        kfac_save_path = os.path.join(args.output_dir, "kfac_store_diag.pt")
-
     method_kwargs = {
         # K-FAC
-        "damp"                : args.damp,
-        "kfac_save_path"      : kfac_save_path,
+        "damp"             : args.damp,
+        "kfac_save_path"   : args.kfac_save_path,
         # Timestep schedule
         "num_timesteps"    : args.num_timesteps,
         "timestep_strategy": args.timestep_strategy,
@@ -413,18 +324,18 @@ def build_config(args: argparse.Namespace) -> PruningConfig:
         # Timestep score aggregation
         "agg_method"       : args.agg_method,
         "strategy"         : args.agg_method,
-        "num_rounds"       : args.num_rounds,
         "alpha_min"        : args.alpha_min,
         "alpha_max"        : args.alpha_max,
         "mv_lambda"        : args.mv_lambda,
-        "reconstruct"      : not args.no_reconstruct,
         # Calibration text data
         "cal_dataset"      : args.cal_dataset,
         "cal_samples"      : args.cal_samples,
         "cal_batch_size"   : args.cal_batch_size,
         "seq_len"          : args.seq_len,
         # Score storage
-        "score_dir"        : score_dir,
+        "score_dir"        : args.score_dir,
+        # Iterative pruning
+        "num_rounds"       : args.num_rounds,
     }
 
     # Optional explicit mask token id
@@ -442,7 +353,7 @@ def build_config(args: argparse.Namespace) -> PruningConfig:
         output_dir         = args.output_dir,
         save_model         = not args.no_save,
 
-        # ── calibration (base pipeline fields) ────────────────────────── #
+        # ── calibration ────────────────────────── #
         calibration = CalibrationConfig(
             dataset     = args.cal_dataset,
             num_samples = args.cal_samples,
@@ -450,31 +361,12 @@ def build_config(args: argparse.Namespace) -> PruningConfig:
             batch_size  = args.cal_batch_size,
             seed        = args.seed,
         ),
-
-        # ── sparsity ──────────────────────────────────────────────────── #
         sparsity = SparsityConfig(
-            sparsity_type    = SparsityType(args.sparsity_type),
-            scope            = SparsityScope(args.sparsity_scope),
-            target_sparsity  = args.sparsity,
-            structured_dim   = args.structured_dim,
-            n                = args.n,
-            m                = args.m,
+            target_sparsity = args.sparsity,
         ),
-
-        # ── evaluation ────────────────────────────────────────────────── #
-        eval = EvalConfig(
-            datasets   = args.eval_datasets,
-            tasks      = args.eval_tasks,
-            seq_len    = args.eval_seq_len,
-            batch_size = args.eval_batch_size,
-        ),
-
-        # ── layer selection ───────────────────────────────────────────── #
         layers_to_prune = args.layers_to_prune,
         layers_to_skip  = args.layers_to_skip,
-
-        # ── method-specific ───────────────────────────────────────────── #
-        method_kwargs = method_kwargs,
+        method_kwargs   = method_kwargs,
     )
 
 
@@ -497,7 +389,6 @@ def load_llada(args: argparse.Namespace):
     return model, tokenizer
 
 
-
 # ======================================================================== #
 #  Diffusion-aware calibration loader                                        #
 # ======================================================================== #
@@ -505,7 +396,7 @@ def load_llada(args: argparse.Namespace):
 def build_calibration_loader(args: argparse.Namespace, tokenizer):
     """
     Build a DataLoader of clean token sequences.
-    Masking is applied per-timestep inside the pruner, not here.
+    Masking is applied per-timestep inside the collector, not here.
     """
     return get_diffusion_calibration_loader(
         dataset_name = args.cal_dataset,
@@ -524,91 +415,64 @@ def build_calibration_loader(args: argparse.Namespace, tokenizer):
 def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
-    torch.manual_seed(see.d)
-    if torch.cuda.is_avail0able():
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
     logger.debug(f"Global seed set to {seed}.")
 
 
 def run(args: argparse.Namespace) -> None:
+    if args.kfac_save_path is None:
+        args.kfac_save_path = os.path.join(args.output_dir, "kfac_store_diag.pt")
+    if args.score_dir is None:
+        args.score_dir = os.path.join(args.output_dir, "scores")
+    if args.num_rounds > 1:
+        args.method = "kfac_obd_iterative"
+
     set_seed(args.seed)
     _print_banner(args)
+    os.makedirs(args.output_dir, exist_ok=True)
 
     # ── 1. Load model + tokenizer ─────────────────────────────────────── #
-    logger.info("=" * 60)
-    logger.info("[1/8] Loading model and tokenizer ...")
+    logger.info("[1/5] Loading model and tokenizer ...")
     model, tokenizer = load_llada(args)
-
-    # ── 2. Build config ───────────────────────────────────────────────── #
     config = build_config(args)
 
-    # ── 3. Baseline evaluation ────────────────────────────────────────── #
-    logger.info("[2/8] Baseline evaluation ...")
-    evaluator        = Evaluator(model, tokenizer, config)
-    baseline_results = {}   # initialized; uncomment below to run baseline eval
-    # baseline_results = evaluator.evaluate_all()
-    # baseline_results["efficiency"] = EfficiencyMetrics.measure(
-    #     model, device=args.device
-    # )
-    # _log_results("BASELINE", baseline_results)
-
-    # ── 4. Build calibration loader ───────────────────────────────────── #
-    logger.info("[3/8] Building calibration data loader ...")
+    # ── 2. Build calibration loader ───────────────────────────────────── #
+    logger.info("[2/5] Building calibration data loader ...")
     cal_loader = build_calibration_loader(args, tokenizer)
 
-    # ── 5. Instantiate pruner ─────────────────────────────────────────── #
-    method_name = config.method
-    logger.info(f"[4/8] Instantiating K-FAC pruner with method {method_name} ...")
-    pruner_cls = registry.get(method_name)
+    # ── 3. Instantiate pruner ─────────────────────────────────────────── #
+    logger.info(f"[3/5] Instantiating K-FAC pruner with method {args.method} ...")
+    pruner_cls = registry.get(args.method)
     pruner     = pruner_cls(model, config)
 
-    # ── 6-9. Pruning lifecycle ────────────────────────────────────────── #
-    if method_name == "kfac_obd_iterative" or hasattr(pruner, "run_iterative_pruning"):
-        logger.info(f"[5/8] Running multi-round iterative K-FAC OBD pruning ({args.num_rounds} rounds) ...")
+    # ── Iterative: collect → score → prune, repeated num_rounds times ── #
+    if args.method == "kfac_obd_iterative" or hasattr(pruner, "run_iterative_pruning"):
+        logger.info(f"[4/5] Running multi-round iterative K-FAC OBD pruning ({args.num_rounds} rounds) ...")
         pruner.run_iterative_pruning(cal_loader)
         pruner.cleanup()
-    else:
-        logger.info("[5/8] Preparing pruner ...")
-        pruner.prepare()
 
-        logger.info("[6/8] Collecting K-FAC statistics across timesteps ...")
-        pruner.collect(cal_loader)
+        if not args.no_save:
+            logger.info(f"[5/5] Saving pruned model to '{args.output_dir}' ...")
+            model.save_pretrained(args.output_dir)
+            tokenizer.save_pretrained(args.output_dir)
 
-        logger.info("[7/8] Computing OBD scores ...")
-        scores = pruner.compute_scores()
+        logger.info("Done.")
+        return
 
-        logger.info("[8/8] Applying structural pruning ...")
-        strategy = get_strategy(config)
-        pruner.apply_pruning(scores, strategy)
-        pruner.post_process()
-        pruner.cleanup()
+    pruner.prepare()
 
-    # ── 10. Post-prune evaluation ─────────────────────────────────────── #
-    logger.info("Post-pruning evaluation ...")
-    pruned_results = evaluator.evaluate_all()
-    pruned_results["efficiency"] = EfficiencyMetrics.measure(
-        model, device=args.device
-    )
-    pruned_results["sparsity"] = SparsityMetrics.measure(model)
-    _log_results("PRUNED", pruned_results)
+    # ── 4. Collect K-FAC statistics ───────────────────────────────────── #
+    logger.info("[4/5] Collecting K-FAC statistics across timesteps ...")
+    pruner.collect(cal_loader)
 
-    # ── 11. Delta report ──────────────────────────────────────────────── #
-    # _report_delta(baseline_results, pruned_results)
-
-    # ── 12. Save ──────────────────────────────────────────────────────── #
-    if not args.no_save:
-        logger.info(f"Saving pruned model to '{args.output_dir}' ...")
-        os.makedirs(args.output_dir, exist_ok=True)
-        model.save_pretrained(args.output_dir)
-        tokenizer.save_pretrained(args.output_dir)
-
-    Serializer.save_results(
-        {"baseline": baseline_results, "pruned": pruned_results},
-        args.output_dir,
-    )
+    # ── 5. Compute + store scores ─────────────────────────────────────── #
+    logger.info(f"[5/5] Computing scores (saved to '{args.score_dir}') ...")
+    pruner.compute_scores()
+    pruner.cleanup()
 
     logger.info("Done.")
-
 
 
 # ======================================================================== #
@@ -619,11 +483,14 @@ def _print_banner(args: argparse.Namespace) -> None:
     lines = [
         "",
         "=" * 65,
-        "  LLaDA Discrete Diffusion Pruning  –  Kronecker-OBD",
+        "  LLaDA Discrete Diffusion  –  K-FAC Collection + Scoring",
         "=" * 65,
         f"  Model              : {args.model}",
+        f"  Method             : {args.method}"
+        + (f"  ({args.num_rounds} rounds, target sparsity {args.sparsity:.0%})" if args.method == "kfac_obd_iterative" else ""),
         f"  Output             : {args.output_dir}",
-        f"  Sparsity           : {args.sparsity:.0%}  ({args.sparsity_type})",
+        f"  K-FAC store        : {args.kfac_save_path}",
+        f"  Score dir          : {args.score_dir}",
         f"  Calibration data   : {args.cal_dataset}  "
         f"(n={args.cal_samples}, seq={args.seq_len})",
         f"  Timesteps          : {args.num_timesteps}  "
@@ -631,7 +498,6 @@ def _print_banner(args: argparse.Namespace) -> None:
         f"  Score aggregation  : {args.agg_method}"
         + (f" (alpha_min={args.alpha_min}, alpha_max={args.alpha_max})" if args.agg_method == "log_decay" else ""),
         f"  Damp               : {args.damp}",
-        f"  Score dir          : {args.score_dir or args.output_dir + '/scores'}",
         f"  Device / dtype     : {args.device} / {args.dtype}",
         f"  Seed               : {args.seed}",
         "=" * 65,
@@ -639,38 +505,6 @@ def _print_banner(args: argparse.Namespace) -> None:
     ]
     for line in lines:
         logger.info(line)
-
-
-def _log_results(tag: str, results: dict) -> None:
-    logger.info(f"  [{tag}]")
-    for k, v in results.items():
-        if isinstance(v, float):
-            logger.info(f"    {k:<40s}: {v:.4f}")
-        elif isinstance(v, int):
-            logger.info(f"    {k:<40s}: {v}")
-        elif isinstance(v, dict):
-            pass    # nested dicts (efficiency sub-metrics) – skip verbose
-
-
-def _report_delta(baseline: dict, pruned: dict) -> None:
-    logger.info("")
-    logger.info("=" * 65)
-    logger.info("  DELTA REPORT")
-    logger.info("=" * 65)
-    for key in baseline:
-        b = baseline.get(key)
-        p = pruned.get(key)
-        if isinstance(b, (int, float)) and isinstance(p, (int, float)):
-            delta = p - b
-            pct   = (delta / b * 100) if b != 0 else float("nan")
-            logger.info(
-                f"  {key:<40s}: "
-                f"{b:>10.4f}  ->  {p:>10.4f}  "
-                f"(Δ {delta:+.4f}, {pct:+.1f} %)"
-            )
-    global_sp = pruned.get("sparsity", {}).get("global", float("nan"))
-    logger.info(f"  {'Global sparsity':<40s}: {global_sp:.2%}")
-    logger.info("=" * 65)
 
 
 # ======================================================================== #

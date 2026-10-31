@@ -1,9 +1,6 @@
 """
 Evaluation harness adapter for discrete diffusion language models (LLaDA).
 Inspired by https://github.com/ML-GSAI/SMDM
-
-Supports:
-  - LLaDA: Monte Carlo masking log-likelihood, greedy suffix check, block-denoising generation
 """
 
 import argparse
@@ -30,18 +27,18 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from data.calibration import _load_wikitext2, _load_c4
-from diffusion_eval_and_vis.diffusion_generate import llada_generate, truncate_at_stops
-from diffusion_eval_and_vis.lm_eval_utils import evaluate_tasks_each
+from data.diffusion_calibration import _load_wikitext2, _load_c4
+from evaluation.diffusion_generate import llada_generate, truncate_at_stops
+from evaluation.lm_eval_utils import evaluate_tasks_each
 from utils.model_utils import _llada_compat_patches, load_llada_model_and_tokenizer
 
 
 logger = logging.getLogger(__name__)
-MASK_TOKEN_ID_DEFAULT = 126336  # LLaDA-8B [MASK] token id
+MASK_TOKEN_ID_DEFAULT = 126336
 
 
 # ======================================================================== #
-#  Utilities                                                                 #
+#  Utilities                                                                                                                                         #
 # ======================================================================== #
 
 def set_seed(seed: int) -> None:
@@ -123,19 +120,19 @@ def evaluate_perplexity(
 
     with torch.no_grad():
         for i in tqdm(range(nsamples), desc=f"PPL/{dataset}"):
-            ids = test_ids[:, i * seq_len : (i + 1) * seq_len].to(device)  # shape (1, L)
+            ids = test_ids[:, i * seq_len : (i + 1) * seq_len].to(device) 
             L = ids.shape[1]
 
             mc_nll_sum = 0.0
             num_batches = max(1, mc_num // mc_batch_size)
 
             for _ in range(num_batches):
-                batch_seq = ids.expand(mc_batch_size, -1).clone()  # (B, L)
-                k = torch.randint(1, L + 1, (mc_batch_size,), device=device)  # (B,)
+                batch_seq = ids.expand(mc_batch_size, -1).clone() 
+                k = torch.randint(1, L + 1, (mc_batch_size,), device=device) 
 
                 rand_matrix = torch.rand(mc_batch_size, L, device=device)
                 sorted_rand, _ = torch.sort(rand_matrix, dim=-1)
-                cutoff = sorted_rand.gather(-1, (k - 1).unsqueeze(-1))  # (B, 1)
+                cutoff = sorted_rand.gather(-1, (k - 1).unsqueeze(-1)) 
                 is_mask = rand_matrix <= cutoff  # (B, L) bool
 
                 noisy = torch.where(is_mask, mask_id, batch_seq)
@@ -146,7 +143,7 @@ def evaluate_perplexity(
 
                 loss_mask = torch.zeros(mc_batch_size, L, device=device, dtype=torch.float32)
                 loss_mask[is_mask] = ce_loss
-                sample_nll = loss_mask.sum(dim=-1) / k.float()  # (B,)
+                sample_nll = loss_mask.sum(dim=-1) / k.float() 
 
                 mc_nll_sum += sample_nll.sum().item()
 
@@ -485,8 +482,6 @@ def main():
             batch_size=args.batch_size, mc_num=args.mc_num, is_check_greedy=args.is_check_greedy, cfg=args.cfg,
             steps=args.steps, gen_length=args.gen_length, block_length=args.block_length, remasking=args.remasking,
         )
-        # one task at a time: each task's results are logged (and saved to --output_path) as soon as it finishes.
-        # gsm8k keeps lm-eval's built-in 5 shots, every other task is zero-shot
         evaluate_tasks_each(lm, clean_tasks, limit=args.limit, output_path=args.output_path, results=results)
 
     # ── Summary ─────────────────────────────────────────────────────── #

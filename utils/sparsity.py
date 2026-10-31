@@ -1,9 +1,7 @@
 """Zero-weight sparsity measurements shared by the compare / baseline pruning scripts."""
 
 from typing import Any, Dict, List
-
 import torch.nn as nn
-
 
 def measure_sparsity(model: nn.Module) -> float:
     """Zero fraction over every nn.Linear / nn.Conv2d weight (lm_head included)."""
@@ -14,7 +12,6 @@ def measure_sparsity(model: nn.Module) -> float:
             total += w.numel()
             zero  += (w == 0).sum().item()
     return zero / total if total > 0 else 0.0
-
 
 def measure_layer_sparsity(model: nn.Module) -> Dict[str, float]:
     """Per-layer zero fraction for all linear/conv2d modules."""
@@ -27,7 +24,6 @@ def measure_layer_sparsity(model: nn.Module) -> Dict[str, float]:
             if total > 0:
                 layer_sparsity[name] = zero / total
     return layer_sparsity
-
 
 def measure_model_sparsity(model: nn.Module) -> Dict[str, Any]:
     """

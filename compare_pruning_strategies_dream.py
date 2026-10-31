@@ -1,6 +1,4 @@
 """
-compare_pruning_strategies_dream.py
-
 Compare multiple score-aggregation strategies for Kronecker-OBD structural
 pruning of Dream-7B-Base (diffusion language model), using pre-computed KFAC statistics.
 
@@ -24,11 +22,6 @@ Dream Diffusion Evaluation Differences:
        mask_indices[:, 0] = False
        mask_indices[:, -1] = False
 
-4. MC Negative Log-Likelihood (NLL):
-   For multiple-choice tasks (arc_easy, arc_challenge, piqa, winogrande, etc.),
-   only the continuation tokens are noised (ftb mode), and the cross-entropy is weighted
-   by 1 / p_mask to compute the true diffusion log-likelihood.
-
 Inputs:
 -------
   --model       : HuggingFace ID or local path (e.g. Dream-org/Dream-v0-Base-7B)
@@ -44,8 +37,6 @@ python compare_pruning_strategies_dream.py \\
     --scores_pkl dream_base_scores_log_decay/pruning_scores_INVERSE.pkl \\
     --global_sparsity 0.30 \\
     --output_dir ./strategy_comparison_results_dream_30 \\
-    --lm_eval_tasks arc_easy arc_challenge piqa winogrande \\
-    --lm_eval_limit 100 \\
     --device cuda
 """
 
@@ -69,31 +60,16 @@ import torch.nn.functional as F
 from tqdm import tqdm
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
-from datasets import Dataset
-try:
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    _HAS_MATPLOTLIB = True
-except ImportError:
-    _HAS_MATPLOTLIB = False
-
-import lm_eval as _lm_eval_lib
-from lm_eval.api.instance import Instance
-from lm_eval.api.model import LM as _LM_base
 
 # Make project root importable
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from config.base_config import SparsityConfig, SparsityScope, SparsityType
 from metrics.diffusion_pruning_score_store import PruningScoreStore
-from utils.pruning_utils import clone_raw_store, make_strategies, zero_cols, zero_rows
+from utils.pruning_utils import clone_raw_store, zero_cols, zero_rows
 from utils.dream_utils import save_shrunk_dream
 from utils.sparsity import measure_layer_sparsity, measure_model_sparsity, measure_sparsity
-from diffusion_eval_and_vis.lm_eval_utils import evaluate_tasks
-from data.calibration import _load_wikitext2, _load_c4
 
 # Re-use layer keywords & score computation helpers
 from methods.kfac_obd_diffusion import (
@@ -114,6 +90,13 @@ from methods.kfac_obd_diffusion import (
     _is_attn_out_layer,
     _get_block_prefix,
 )
+from evaluation.eval_dream import (  # noqa: F401  (Dream evaluation lives in its own module)
+    DREAM_MASK_TOKEN_ID_DEFAULT,
+    DREAM_BOS_TOKEN_ID_DEFAULT,
+    DREAM_EOS_TOKEN_ID_DEFAULT,
+    evaluate_perplexity_dream,
+    load_dream_model_and_tokenizer,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -122,20 +105,28 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-from diffusion_eval_and_vis.eval_dream import (  # noqa: F401  (Dream evaluation lives in its own module)
-    DREAM_MASK_TOKEN_ID_DEFAULT,
-    DREAM_BOS_TOKEN_ID_DEFAULT,
-    DREAM_EOS_TOKEN_ID_DEFAULT,
-    DreamLM,
-    _wrap_dream_for_lm_eval,
-    evaluate_perplexity_dream,
-    load_dream_model_and_tokenizer,
-)
-
 
 # ======================================================================== #
-#  Pruning Strategy Registry                                               #
+#  Pruning Strategy Registry                                                                                                       #
 # ======================================================================== #
+
+def make_strategies(total_timesteps: int = 1000) -> List[Dict]:
+    """
+    Temporal score-aggregation strategies compared in this script. Each is a dict with
+        name   : label
+        method : base method for PruningScoreStore.aggregate() (unused when _custom is set)
+        kwargs : extra kwargs for PruningScoreStore.aggregate()
+        _custom: tag for a custom weight / pooling function (plus _mv_lambda / _mv_mode for mean_var)
+    """
+    return [
+        {"name": "log_decay_reversed", "method": "sum", "kwargs": {}, "_custom": "log_reversed"},
+        {"name": "inv_linear", "method": "sum", "kwargs": {}, "_custom": "inv_linear"},
+        {"name": "snr_weighted", "method": "sum", "kwargs": {}, "_custom": "snr_weighted"},
+        {"name": "linear_ramp", "method": "sum", "kwargs": {}, "_custom": "linear_ramp"},
+        {"name": "mean_plus_1p0std", "method": "sum", "kwargs": {}, "_custom": "mean_var", "_mv_lambda": 1.0, "_mv_mode": "add"},
+        {"name": "max_pooling", "method": "sum", "kwargs": {}, "_custom": "max_pooling"},
+    ]
+
 
 def _build_custom_weights(tag: str, timesteps: List[int], total_timesteps: int = 1000) -> Dict[int, float]:
     """Compute normalized scalar weights w(t) for each calibration timestep."""
@@ -146,31 +137,14 @@ def _build_custom_weights(tag: str, timesteps: List[int], total_timesteps: int =
         t_f = float(t)
         if tag == "log_reversed":
             w = math.log(1.0 + t_f)
-        elif tag == "sqrt_decay":
-            w = math.sqrt(max(1.0, T_max - t_f + 1.0))
         elif tag == "linear_ramp":
             w = max(0.01, t_f / T_max)
         elif tag == "inv_linear":
             w = max(0.01, 1.0 - t_f / T_max)
-        elif tag == "inv_quadratic":
-            w = max(0.001, (1.0 - t_f / T_max) ** 2)
-        elif tag == "exp_decay":
-            w = math.exp(-2.0 * t_f / T_max)
-        elif tag == "cosine_decay":
-            w = 0.5 * (1.0 + math.cos(math.pi * t_f / T_max))
-        elif tag == "gaussian_bandpass":
-            sigma = 0.2 * T_max
-            mu = 0.5 * T_max
-            w = math.exp(-0.5 * ((t_f - mu) / sigma) ** 2)
-        elif tag == "triangular_window":
-            w = max(0.0, 1.0 - abs(t_f - 0.5 * T_max) / (0.5 * T_max))
-        elif tag == "mask_entropy":
-            p = max(1e-4, min(1.0 - 1e-4, t_f / T_max))
-            w = -p * math.log2(p) - (1.0 - p) * math.log2(1.0 - p)
         elif tag == "snr_weighted":
             w = (T_max - t_f) / (t_f + 10.0)
         else:
-            w = 1.0
+            raise ValueError(f"Unknown custom weight tag: {tag!r}")
         raw[t] = max(1e-8, float(w))
 
     total = sum(raw.values())
@@ -229,25 +203,16 @@ def _aggregate_mean_variance(
     return agg
 
 
-def _aggregate_custom_non_linear(
+def _aggregate_max_pooling(
     raw_scores: Dict[str, Dict[int, torch.Tensor]],
-    custom_tag: str,
 ) -> Dict[str, torch.Tensor]:
-    """Aggregate per-timestep scores with max-pooling, softmax, or top-k mean."""
+    """Aggregate per-timestep scores with element-wise max over timesteps."""
     agg: Dict[str, torch.Tensor] = {}
     for layer_name, t_dict in raw_scores.items():
         if not t_dict:
             continue
         stacked = torch.stack(list(t_dict.values()), dim=0).float()
-        if custom_tag == "max_pooling":
-            agg[layer_name] = stacked.max(dim=0).values
-        elif custom_tag == "softmax_weighted":
-            weights = torch.softmax(stacked, dim=0)
-            agg[layer_name] = (stacked * weights).sum(dim=0)
-        elif custom_tag == "topk_mean_25":
-            k = max(1, int(math.ceil(stacked.shape[0] * 0.25)))
-            topk_vals = torch.topk(stacked, k=k, dim=0, largest=True).values
-            agg[layer_name] = topk_vals.mean(dim=0)
+        agg[layer_name] = stacked.max(dim=0).values
     return agg
 
 
@@ -266,8 +231,8 @@ def _aggregate_store(
             mode=strategy.get("_mv_mode", "add"),
         )
 
-    if custom_tag in ("max_pooling", "softmax_weighted", "topk_mean_25"):
-        return _aggregate_custom_non_linear(store._raw, custom_tag)
+    if custom_tag == "max_pooling":
+        return _aggregate_max_pooling(store._raw)
 
     if custom_tag is not None:
         timesteps = sorted(next(iter(store._raw.values())).keys())
@@ -280,8 +245,265 @@ def _aggregate_store(
 
 
 # ======================================================================== #
-#  Coupled & Global Pruning Logic                                          #
+#  Coupled & Global Pruning Logic                                                                                              #
 # ======================================================================== #
+
+_LayerList = List[Tuple[str, nn.Module]]
+
+
+def _row_scores_1d(s: torch.Tensor) -> torch.Tensor:
+    """Collapse a 2-D score matrix to per-row (output unit) scores."""
+    return s.mean(dim=1) if s.dim() == 2 else s
+
+
+def _col_scores_1d(s: torch.Tensor) -> torch.Tensor:
+    """Collapse a 2-D score matrix to per-column (input unit) scores."""
+    return s.mean(dim=0) if s.dim() == 2 else s
+
+
+def _topk_keep_mask(scores_1d: torch.Tensor, sparsity: float) -> torch.Tensor:
+    """Boolean keep-mask: prune ceil(n * sparsity) lowest-scoring units, always keeping at least one."""
+    n_units = scores_1d.numel()
+    n_prune = max(1, int(math.ceil(n_units * sparsity)))
+    keep_count = max(1, n_units - n_prune)
+    top_idx = torch.topk(scores_1d, k=keep_count, largest=True).indices
+    mask = torch.zeros(n_units, dtype=torch.bool, device=scores_1d.device)
+    mask[top_idx] = True
+    return mask
+
+
+def _zero_and_record(
+    layers: _LayerList,
+    mask: torch.Tensor,
+    axis: str,
+    target_sparsity: float,
+    processed: set,
+    resolved_sparsities: Dict[str, float],
+    truncate: bool = False,
+) -> None:
+    """Zero rows (axis='row') or columns (axis='col') of each layer and record it as pruned.
+
+    If truncate is True, the row mask is sliced to each layer's output dim (used for GQA K/V).
+    """
+    for name, module in layers:
+        if axis == "row":
+            zero_rows(module, mask[: module.weight.shape[0]] if truncate else mask)
+        else:
+            zero_cols(module, mask)
+        processed.add(name)
+        resolved_sparsities[name] = target_sparsity
+
+
+def _group_layers_by_block(prunable_layers: _LayerList) -> Dict[str, _LayerList]:
+    """Group prunable layers by transformer block prefix."""
+    blocks: Dict[str, _LayerList] = defaultdict(list)
+    for name, module in prunable_layers:
+        blocks[_get_block_prefix(name)].append((name, module))
+    return blocks
+
+
+def _couple_mlp_scores(
+    u_1d: List[torch.Tensor],
+    d_1d: List[torch.Tensor],
+    coupling_mode: str,
+) -> torch.Tensor:
+    """Combine up/gate row scores and down column scores into one score per intermediate channel."""
+    if coupling_mode == "sum":
+        return torch.stack(u_1d).sum(dim=0) + torch.stack(d_1d).sum(dim=0)
+
+    avg_up   = torch.stack(u_1d).mean(dim=0)
+    avg_down = torch.stack(d_1d).mean(dim=0)
+    if avg_up.shape != avg_down.shape:
+        return avg_up
+    if coupling_mode == "geometric":
+        return torch.sqrt(torch.clamp(avg_up * avg_down, min=1e-12))
+    return 0.5 * (avg_up + avg_down)
+
+
+def _prune_mlp_block(
+    block_layers: _LayerList,
+    scores: Dict[str, torch.Tensor],
+    target_sparsity: float,
+    coupling_mode: str,
+    processed: set,
+    resolved_sparsities: Dict[str, float],
+) -> None:
+    """Coupled channel pruning: rows of up/gate projections and columns of the down projection."""
+    up_layers   = [(n, m) for n, m in block_layers if _is_up_proj_layer(n)]
+    down_layers = [(n, m) for n, m in block_layers if _is_down_proj_layer(n)]
+    if not (up_layers and down_layers):
+        return
+
+    all_up   = [scores.get(n) for n, _ in up_layers   if scores.get(n) is not None]
+    all_down = [scores.get(n) for n, _ in down_layers if scores.get(n) is not None]
+    if not (all_up and all_down):
+        return
+
+    coupled = _couple_mlp_scores(
+        [_row_scores_1d(s) for s in all_up],
+        [_col_scores_1d(s) for s in all_down],
+        coupling_mode,
+    )
+    mask_1d = _topk_keep_mask(coupled, target_sparsity)
+
+    _zero_and_record(up_layers, mask_1d, "row", target_sparsity, processed, resolved_sparsities)
+    _zero_and_record(down_layers, mask_1d, "col", target_sparsity, processed, resolved_sparsities)
+
+
+def _compute_head_damages(
+    q_score_1d: torch.Tensor,
+    o_score_1d: torch.Tensor,
+    k_score_1d: Optional[torch.Tensor],
+    v_score_1d: Optional[torch.Tensor],
+    n_heads: int,
+    head_dim: int,
+    g: int,
+) -> torch.Tensor:
+    """Per-query-head damage: Q + O slice sums plus shared K/V slice sums split across the g heads in each group."""
+    head_damages = torch.zeros(n_heads, device=q_score_1d.device)
+    for h in range(n_heads):
+        s_idx = h * head_dim
+        e_idx = (h + 1) * head_dim
+        dq = q_score_1d[s_idx:e_idx].sum()
+        do = o_score_1d[s_idx:e_idx].sum()
+        h_kv = h // g
+        kv_s = h_kv * head_dim
+        kv_e = (h_kv + 1) * head_dim
+        dk = k_score_1d[kv_s:kv_e].sum() / float(g) if k_score_1d is not None else 0.0
+        dv = v_score_1d[kv_s:kv_e].sum() / float(g) if v_score_1d is not None else 0.0
+        head_damages[h] = dq + do + dk + dv
+    return head_damages
+
+
+def _prune_attn_heads(
+    q_layers: _LayerList,
+    k_layers: _LayerList,
+    v_layers: _LayerList,
+    o_layers: _LayerList,
+    scores: Dict[str, torch.Tensor],
+    q_score_1d: torch.Tensor,
+    o_score_1d: torch.Tensor,
+    n_heads: int,
+    n_kv_heads: int,
+    head_dim: int,
+    target_sparsity: float,
+    processed: set,
+    resolved_sparsities: Dict[str, float],
+) -> None:
+    """Head-wise (GQA-aware) attention pruning; a KV head is kept if any of its query heads is kept."""
+    g = max(1, n_heads // n_kv_heads)
+
+    k_score = scores.get(k_layers[0][0]) if k_layers else None
+    v_score = scores.get(v_layers[0][0]) if v_layers else None
+    k_score_1d = _row_scores_1d(k_score) if k_score is not None else None
+    v_score_1d = _row_scores_1d(v_score) if v_score is not None else None
+
+    head_damages = _compute_head_damages(q_score_1d, o_score_1d, k_score_1d, v_score_1d, n_heads, head_dim, g)
+    head_keep = _topk_keep_mask(head_damages, target_sparsity)
+
+    q_o_mask = head_keep.repeat_interleave(head_dim)
+    kv_head_keep = head_keep.view(n_kv_heads, g).any(dim=1)
+    kv_mask = kv_head_keep.repeat_interleave(head_dim)
+
+    _zero_and_record(q_layers, q_o_mask, "row", target_sparsity, processed, resolved_sparsities)
+    _zero_and_record(k_layers, kv_mask, "row", target_sparsity, processed, resolved_sparsities)
+    _zero_and_record(v_layers, kv_mask, "row", target_sparsity, processed, resolved_sparsities)
+    _zero_and_record(o_layers, q_o_mask, "col", target_sparsity, processed, resolved_sparsities)
+
+
+def _prune_attn_channels(
+    q_layers: _LayerList,
+    k_layers: _LayerList,
+    v_layers: _LayerList,
+    o_layers: _LayerList,
+    q_score_1d: torch.Tensor,
+    o_score_1d: torch.Tensor,
+    target_sparsity: float,
+    processed: set,
+    resolved_sparsities: Dict[str, float],
+) -> None:
+    """Channel-wise attention pruning coupled across Q/K/V rows and O columns (MHA only)."""
+    channel_damages = q_score_1d + o_score_1d
+    mask_1d = _topk_keep_mask(channel_damages, target_sparsity)
+
+    _zero_and_record(q_layers, mask_1d, "row", target_sparsity, processed, resolved_sparsities)
+    _zero_and_record(k_layers, mask_1d, "row", target_sparsity, processed, resolved_sparsities, truncate=True)
+    _zero_and_record(v_layers, mask_1d, "row", target_sparsity, processed, resolved_sparsities, truncate=True)
+    _zero_and_record(o_layers, mask_1d, "col", target_sparsity, processed, resolved_sparsities)
+
+
+def _prune_attn_block(
+    model: nn.Module,
+    block_layers: _LayerList,
+    scores: Dict[str, torch.Tensor],
+    target_sparsity: float,
+    attn_coupling_mode: str,
+    processed: set,
+    resolved_sparsities: Dict[str, float],
+) -> None:
+    """Coupled attention pruning for one block, dispatching to head- or channel-wise mode."""
+    if attn_coupling_mode not in ("head", "channel"):
+        return
+
+    q_layers = [(n, m) for n, m in block_layers if _is_q_proj_layer(n)]
+    k_layers = [(n, m) for n, m in block_layers if _is_k_proj_layer(n)]
+    v_layers = [(n, m) for n, m in block_layers if _is_v_proj_layer(n)]
+    o_layers = [(n, m) for n, m in block_layers if _is_attn_out_layer(n)]
+    if not (q_layers and o_layers):
+        return
+
+    q_score = scores.get(q_layers[0][0])
+    o_score = scores.get(o_layers[0][0])
+    if q_score is None or o_score is None:
+        return
+
+    q_score_1d = _row_scores_1d(q_score)
+    o_score_1d = _col_scores_1d(o_score)
+    d_model = q_score_1d.numel()
+
+    cfg = getattr(model, "config", None)
+    n_heads = getattr(cfg, "num_attention_heads", 28)
+    n_kv_heads = getattr(cfg, "num_key_value_heads", 4)
+    head_dim = d_model // n_heads
+
+    effective_attn_mode = attn_coupling_mode
+    if attn_coupling_mode == "channel" and n_heads != n_kv_heads:
+        logger.warning(
+            f"  [AttnPruning] attn_coupling_mode='channel' is invalid for GQA "
+            f"(n_heads={n_heads} != n_kv_heads={n_kv_heads}). "
+            f"Falling back to 'head' coupling mode to prevent attention coordinate corruption."
+        )
+        effective_attn_mode = "head"
+
+    if effective_attn_mode == "head":
+        _prune_attn_heads(
+            q_layers, k_layers, v_layers, o_layers, scores,
+            q_score_1d, o_score_1d, n_heads, n_kv_heads, head_dim,
+            target_sparsity, processed, resolved_sparsities,
+        )
+    else:
+        _prune_attn_channels(
+            q_layers, k_layers, v_layers, o_layers,
+            q_score_1d, o_score_1d,
+            target_sparsity, processed, resolved_sparsities,
+        )
+
+
+def _prune_unpaired_layers(
+    prunable_layers: _LayerList,
+    scores: Dict[str, torch.Tensor],
+    target_sparsity: float,
+    processed: set,
+    resolved_sparsities: Dict[str, float],
+) -> None:
+    """Fallback: independent row pruning for any layer not handled by MLP/attention coupling."""
+    for name, module in prunable_layers:
+        if name in processed or name not in scores:
+            continue
+        mask = _topk_keep_mask(_row_scores_1d(scores[name]), target_sparsity)
+        zero_rows(module, mask)
+        resolved_sparsities[name] = target_sparsity
+
 
 def _apply_coupled_structured_pruning(
     model: nn.Module,
@@ -293,177 +515,13 @@ def _apply_coupled_structured_pruning(
 ) -> Dict[str, float]:
     """Apply coupled structured pruning across MLP and Attention layers."""
     resolved_sparsities: Dict[str, float] = {}
-    blocks: Dict[str, List] = defaultdict(list)
-    for name, module in prunable_layers:
-        prefix = _get_block_prefix(name)
-        blocks[prefix].append((name, module))
-
     processed: set = set()
 
-    for prefix, block_layers in blocks.items():
-        # 1. MLP Channels Coupling
-        up_layers   = [(n, m) for n, m in block_layers if _is_up_proj_layer(n)]
-        down_layers = [(n, m) for n, m in block_layers if _is_down_proj_layer(n)]
+    for block_layers in _group_layers_by_block(prunable_layers).values():
+        _prune_mlp_block(block_layers, scores, target_sparsity, coupling_mode, processed, resolved_sparsities)
+        _prune_attn_block(model, block_layers, scores, target_sparsity, attn_coupling_mode, processed, resolved_sparsities)
 
-        if up_layers and down_layers:
-            all_up   = [scores.get(n) for n, _ in up_layers   if scores.get(n) is not None]
-            all_down = [scores.get(n) for n, _ in down_layers if scores.get(n) is not None]
-
-            if all_up and all_down:
-                u_1d = [s.mean(dim=1) if s.dim() == 2 else s for s in all_up]
-                d_1d = [s.mean(dim=0) if s.dim() == 2 else s for s in all_down]
-
-                if coupling_mode == "sum":
-                    coupled = torch.stack(u_1d).sum(dim=0) + torch.stack(d_1d).sum(dim=0)
-                else:
-                    avg_up   = torch.stack(u_1d).mean(dim=0)
-                    avg_down = torch.stack(d_1d).mean(dim=0)
-                    if avg_up.shape == avg_down.shape:
-                        if coupling_mode == "geometric":
-                            coupled = torch.sqrt(torch.clamp(avg_up * avg_down, min=1e-12))
-                        elif coupling_mode == "harmonic":
-                            coupled = (2.0 * avg_up * avg_down) / (avg_up + avg_down + 1e-12)
-                        else:
-                            coupled = 0.5 * (avg_up + avg_down)
-                    else:
-                        coupled = avg_up
-
-                d_ff = coupled.numel()
-                k = max(1, int(math.ceil(d_ff * target_sparsity)))
-                keep_count = max(1, d_ff - k)
-                top_idx = torch.topk(coupled, k=keep_count, largest=True).indices
-                mask_1d = torch.zeros(d_ff, dtype=torch.bool, device=coupled.device)
-                mask_1d[top_idx] = True
-
-                for u_n, u_m in up_layers:
-                    zero_rows(u_m, mask_1d)
-                    processed.add(u_n)
-                    resolved_sparsities[u_n] = target_sparsity
-                for d_n, d_m in down_layers:
-                    zero_cols(d_m, mask_1d)
-                    processed.add(d_n)
-                    resolved_sparsities[d_n] = target_sparsity
-
-        # 2. Attention Coupling
-        if attn_coupling_mode in ("head", "channel"):
-            q_layers = [(n, m) for n, m in block_layers if _is_q_proj_layer(n)]
-            k_layers = [(n, m) for n, m in block_layers if _is_k_proj_layer(n)]
-            v_layers = [(n, m) for n, m in block_layers if _is_v_proj_layer(n)]
-            o_layers = [(n, m) for n, m in block_layers if _is_attn_out_layer(n)]
-
-            if q_layers and o_layers:
-                q_name, q_module = q_layers[0]
-                o_name, o_module = o_layers[0]
-                q_score = scores.get(q_name)
-                o_score = scores.get(o_name)
-
-                if q_score is not None and o_score is not None:
-                    q_score_1d = q_score.mean(dim=1) if q_score.dim() == 2 else q_score
-                    o_score_1d = o_score.mean(dim=0) if o_score.dim() == 2 else o_score
-                    d_model = q_score_1d.numel()
-
-                    cfg = getattr(model, "config", None)
-                    n_heads = getattr(cfg, "num_attention_heads", 28)
-                    n_kv_heads = getattr(cfg, "num_key_value_heads", 4)
-                    head_dim = d_model // n_heads
-                    g = max(1, n_heads // n_kv_heads)
-
-                    effective_attn_mode = attn_coupling_mode
-                    if attn_coupling_mode == "channel" and n_heads != n_kv_heads:
-                        logger.warning(
-                            f"  [AttnPruning] attn_coupling_mode='channel' is invalid for GQA "
-                            f"(n_heads={n_heads} != n_kv_heads={n_kv_heads}). "
-                            f"Falling back to 'head' coupling mode to prevent attention coordinate corruption."
-                        )
-                        effective_attn_mode = "head"
-
-                    if effective_attn_mode == "head":
-                        k_score_1d = scores.get(k_layers[0][0]) if k_layers and scores.get(k_layers[0][0]) is not None else None
-                        v_score_1d = scores.get(v_layers[0][0]) if v_layers and scores.get(v_layers[0][0]) is not None else None
-                        if k_score_1d is not None and k_score_1d.dim() == 2:
-                            k_score_1d = k_score_1d.mean(dim=1)
-                        if v_score_1d is not None and v_score_1d.dim() == 2:
-                            v_score_1d = v_score_1d.mean(dim=1)
-
-                        head_damages = torch.zeros(n_heads, device=q_score.device)
-                        for h in range(n_heads):
-                            s_idx = h * head_dim
-                            e_idx = (h + 1) * head_dim
-                            dq = q_score_1d[s_idx:e_idx].sum()
-                            do = o_score_1d[s_idx:e_idx].sum()
-                            h_kv = h // g
-                            kv_s = h_kv * head_dim
-                            kv_e = (h_kv + 1) * head_dim
-                            dk = k_score_1d[kv_s:kv_e].sum() / float(g) if k_score_1d is not None else 0.0
-                            dv = v_score_1d[kv_s:kv_e].sum() / float(g) if v_score_1d is not None else 0.0
-                            head_damages[h] = dq + do + dk + dv
-
-                        k_heads = max(1, int(math.ceil(n_heads * target_sparsity)))
-                        keep_heads = max(1, n_heads - k_heads)
-                        top_heads = torch.topk(head_damages, k=keep_heads, largest=True).indices
-                        head_keep = torch.zeros(n_heads, dtype=torch.bool, device=q_score.device)
-                        head_keep[top_heads] = True
-
-                        q_o_mask = head_keep.repeat_interleave(head_dim)
-                        kv_head_keep = head_keep.view(n_kv_heads, g).any(dim=1)
-                        kv_mask = kv_head_keep.repeat_interleave(head_dim)
-
-                        for q_n, q_m in q_layers:
-                            zero_rows(q_m, q_o_mask)
-                            processed.add(q_n)
-                            resolved_sparsities[q_n] = target_sparsity
-                        for k_n, k_m in k_layers:
-                            zero_rows(k_m, kv_mask)
-                            processed.add(k_n)
-                            resolved_sparsities[k_n] = target_sparsity
-                        for v_n, v_m in v_layers:
-                            zero_rows(v_m, kv_mask)
-                            processed.add(v_n)
-                            resolved_sparsities[v_n] = target_sparsity
-                        for o_n, o_m in o_layers:
-                            zero_cols(o_m, q_o_mask)
-                            processed.add(o_n)
-                            resolved_sparsities[o_n] = target_sparsity
-
-                    elif effective_attn_mode == "channel":
-                        channel_damages = q_score_1d + o_score_1d
-                        k_prune = max(1, int(math.ceil(d_model * target_sparsity)))
-                        keep_count = max(1, d_model - k_prune)
-                        top_idx = torch.topk(channel_damages, k=keep_count, largest=True).indices
-                        mask_1d = torch.zeros(d_model, dtype=torch.bool, device=q_score.device)
-                        mask_1d[top_idx] = True
-
-                        for q_n, q_m in q_layers:
-                            zero_rows(q_m, mask_1d)
-                            processed.add(q_n)
-                            resolved_sparsities[q_n] = target_sparsity
-                        for k_n, k_m in k_layers:
-                            zero_rows(k_m, mask_1d[:k_m.weight.shape[0]])
-                            processed.add(k_n)
-                            resolved_sparsities[k_n] = target_sparsity
-                        for v_n, v_m in v_layers:
-                            zero_rows(v_m, mask_1d[:v_m.weight.shape[0]])
-                            processed.add(v_n)
-                            resolved_sparsities[v_n] = target_sparsity
-                        for o_n, o_m in o_layers:
-                            zero_cols(o_m, mask_1d)
-                            processed.add(o_n)
-                            resolved_sparsities[o_n] = target_sparsity
-
-    # Fallback: prune any remaining unpaired linear layers
-    for name, module in prunable_layers:
-        if name not in processed and name in scores:
-            sc = scores[name]
-            sc_1d = sc.mean(dim=1) if sc.dim() == 2 else sc
-            n_units = sc_1d.numel()
-            k = max(1, int(math.ceil(n_units * target_sparsity)))
-            keep_count = max(1, n_units - k)
-            top_idx = torch.topk(sc_1d, k=keep_count, largest=True).indices
-            mask = torch.zeros(n_units, dtype=torch.bool, device=sc.device)
-            mask[top_idx] = True
-            zero_rows(module, mask)
-            resolved_sparsities[name] = target_sparsity
-
+    _prune_unpaired_layers(prunable_layers, scores, target_sparsity, processed, resolved_sparsities)
     return resolved_sparsities
 
 
@@ -522,8 +580,6 @@ def _apply_global_sparsity_pruning(
                     if avg_up.shape == avg_down.shape:
                         if coupling_mode == "geometric":
                             eff = torch.sqrt(torch.clamp(avg_up * avg_down, min=1e-12))
-                        elif coupling_mode == "harmonic":
-                            eff = (2.0 * avg_up * avg_down) / (avg_up + avg_down + 1e-12)
                         else:
                             eff = 0.5 * (avg_up + avg_down)
                     else:
@@ -702,7 +758,7 @@ def _apply_global_sparsity_pruning(
 
 
 # ======================================================================== #
-#  Weight Snapshot & Helper Functions                                      #
+#  Weight Snapshot & Helper Functions                                                                                     #
 # ======================================================================== #
 
 def _snapshot_weights(model: nn.Module) -> Dict[str, torch.Tensor]:
@@ -748,14 +804,12 @@ def _get_prunable_layers(
     return prunable
 
 
-def _print_summary(results: Dict[str, Any], eval_datasets: List[str], lm_tasks: List[str]) -> None:
+def _print_summary(results: Dict[str, Any], eval_datasets: List[str]) -> None:
     """Print an ASCII summary table of strategy comparisons."""
     logger.info("=" * 90)
     logger.info("  DREAM PRUNING RESULTS SUMMARY")
     logger.info("=" * 90)
     header = f"{'Strategy':<28} " + " ".join([f"{f'ppl_{d}':>10}" for d in eval_datasets])
-    for task in lm_tasks:
-        header += f" {task[:8]:>8}"
     header += "  Sparsity"
     logger.info(header)
     logger.info("-" * len(header))
@@ -765,60 +819,12 @@ def _print_summary(results: Dict[str, Any], eval_datasets: List[str], lm_tasks: 
         for d in eval_datasets:
             ppl = metrics.get(f"perplexity_{d}", float("nan"))
             row += f"{ppl:>10.2f} " if not math.isnan(ppl) else f"{'nan':>10} "
-        for task in lm_tasks:
-            acc = metrics.get(f"acc_{task}", float("nan"))
-            row += f"{acc:>8.4f} " if not math.isnan(acc) else f"{'nan':>8} "
         sp = metrics.get("actual_sparsity", float("nan")) * 100
         row += f" {sp:>8.2f}%"
         logger.info(row)
     logger.info("=" * 90)
 
 
-def _plot_comparison(results: Dict[str, Any], output_path: str, eval_datasets: List[str], lm_tasks: List[str]) -> None:
-    """Generate and save comparative bar charts of perplexity and downstream accuracy."""
-    if not _HAS_MATPLOTLIB:
-        logger.warning("  matplotlib not available – skipping plot.")
-        return
-    strat_names = list(results.keys())
-    if not strat_names:
-        return
-
-    n_cols = len(eval_datasets) + (1 if lm_tasks else 0)
-    fig, axes = plt.subplots(1, n_cols, figsize=(6 * n_cols, max(6, len(strat_names) * 0.4)), squeeze=False)
-    y_pos = np.arange(len(strat_names))
-
-    col_idx = 0
-    # Plot perplexity
-    for d in eval_datasets:
-        vals = [results[s].get(f"perplexity_{d}", float("nan")) for s in strat_names]
-        ax = axes[0][col_idx]
-        ax.barh(y_pos, vals, color="salmon", alpha=0.8)
-        ax.set_yticks(y_pos)
-        ax.set_yticklabels(strat_names, fontsize=8)
-        ax.set_xlabel(f"Perplexity ({d}) [Lower is Better]")
-        ax.set_title(f"Dream Diffusion PPL: {d}")
-        ax.grid(axis="x", linestyle="--", alpha=0.5)
-        col_idx += 1
-
-    # Plot average downstream task accuracy
-    if lm_tasks:
-        ax = axes[0][col_idx]
-        avg_accs = []
-        for s in strat_names:
-            accs = [results[s].get(f"acc_{task}", float("nan")) for task in lm_tasks]
-            valid_accs = [a for a in accs if not math.isnan(a)]
-            avg_accs.append(np.mean(valid_accs) if valid_accs else float("nan"))
-        ax.barh(y_pos, avg_accs, color="steelblue", alpha=0.8)
-        ax.set_yticks(y_pos)
-        ax.set_yticklabels(strat_names, fontsize=8)
-        ax.set_xlabel("Mean Accuracy [Higher is Better]")
-        ax.set_title("Downstream Tasks Accuracy")
-        ax.grid(axis="x", linestyle="--", alpha=0.5)
-
-    plt.tight_layout()
-    plt.savefig(output_path, dpi=200)
-    plt.close(fig)
-    logger.info(f"Plot saved to: {output_path}")
 
 
 # ======================================================================== #
@@ -857,7 +863,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--strategies", nargs="*", default=None,
                    help="Subset of strategy names to run (default: all registered).")
-    p.add_argument("--coupling_mode", default="geometric", choices=["arithmetic", "geometric", "harmonic", "sum"],
+    p.add_argument("--coupling_mode", default="geometric", choices=["arithmetic", "geometric", "sum"],
                    help="Coupling mode for MLP.")
     p.add_argument("--attn_coupling_mode", default="head", choices=["head", "channel", "none"],
                    help="Coupling mode for Attention layers (supports Dream GQA head-wise pruning).")
@@ -866,23 +872,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--layers_to_skip", nargs="*", default=[],
                    help="Substring patterns of layer names to skip.")
     p.add_argument("--mc_num", type=int, default=128,
-                   help="Monte Carlo masking iterations for Dream MC evaluation (standard setting: mc_num 128, batch 32).")
-    p.add_argument("--lm_eval_steps", type=int, default=None,
-                   help="Compatibility argument for diffusion steps.")
+                   help="Monte Carlo masking iterations for Dream perplexity evaluation.")
     p.add_argument("--mc_batch_size", type=int, default=32,
                    help="Batch size for MC evaluation (must divide mc_num).")
-    p.add_argument("--lm_eval_tasks", nargs="+",
-                   default=["arc_easy", "winogrande", "piqa", "arc_challenge", "hellaswag", "boolq", "gsm8k"],
-                   help="lm-eval tasks to evaluate.")
-    p.add_argument("--lm_eval_limit", type=lambda x: None if x.lower() == "none" else int(x), default=100,
-                   help="Max samples per lm-eval task (None = full evaluation).")
     p.add_argument("--add_bos_token", action="store_true", default=True,
                    help="Prepend BOS token (<|beginoftext|>) during evaluation (required by Dream).")
     p.add_argument("--save_model", action="store_true", default=False,
                    help="Physically shrink (MLP channels only; attention stays full size with zeros) and save the "
                         "pruned model checkpoint for each strategy.")
     p.add_argument("--skip_baseline_eval", action="store_true", default=False,
-                   help="Skip baseline evaluation (0% sparsity).")
+                   help="Skip baseline evaluation (0%% sparsity).")
     return p.parse_args()
 
 
@@ -908,41 +907,6 @@ def main() -> None:
     # 2. Evaluation Helper
     def _run_eval(curr_model: nn.Module) -> Dict[str, Any]:
         metrics: Dict[str, Any] = {}
-
-        # Downstream multiple-choice tasks via DreamLM
-        if args.lm_eval_tasks:
-            try:
-                lm = _wrap_dream_for_lm_eval(
-                    model=curr_model,
-                    tokenizer=tokenizer,
-                    batch_size=args.mc_batch_size,
-                    mc_num=args.mc_num,
-                    device=args.device,
-                )
-                task_res = evaluate_tasks(      # gsm8k: built-in 5 shots, every other task zero-shot
-                    lm, args.lm_eval_tasks, limit=args.lm_eval_limit, simple_evaluate=_lm_eval_lib.simple_evaluate,
-                )
-                for task, res_dict in task_res.get("results", {}).items():
-                    acc = None
-                    for k in (
-                        "acc,none",
-                        "acc",
-                        "exact_match,strict-match",
-                        "exact_match,flexible-extract",
-                        "exact_match,none",
-                        "exact_match",
-                        "acc_norm,none",
-                        "acc_norm",
-                    ):
-                        if k in res_dict:
-                            acc = res_dict[k]
-                            break
-                    if acc is None:
-                        acc = float("nan")
-                    metrics[f"acc_{task}"] = acc
-                    logger.info(f"    {task}: acc/em={acc:.4f}")
-            except Exception as exc:
-                logger.warning(f"  lm-eval task evaluation error: {exc}")
 
         # Perplexity evaluation using Dream continuous diffusion ELBO
         for ds in args.eval_datasets:
@@ -1107,10 +1071,6 @@ def main() -> None:
                         for k, v in model_sp["categories"].items())
         )
 
-        if args.save_model:
-            save_path = os.path.join(args.output_dir, f"model_{strat_name}")
-            save_shrunk_dream(model, tokenizer, save_path)
-            logger.info(f"    Saved shrunk pruned model to {save_path}")
 
         # C. Evaluate
         eval_metrics = _run_eval(model)
@@ -1140,15 +1100,13 @@ def main() -> None:
 
     # 7. Print Summary and Save Artifacts
     logger.info("  [6/7] Generating summary …")
-    _print_summary(comparison_results, args.eval_datasets, args.lm_eval_tasks)
+    _print_summary(comparison_results, args.eval_datasets)
 
     json_path = os.path.join(args.output_dir, "strategy_comparison.json")
     with open(json_path, "w") as f:
         json.dump(comparison_results, f, indent=2)
     logger.info(f"  [7/7] Results saved to: {json_path}")
 
-    plot_path = os.path.join(args.output_dir, "strategy_comparison.png")
-    _plot_comparison(comparison_results, plot_path, args.eval_datasets, args.lm_eval_tasks)
     logger.info("Done!")
 
 

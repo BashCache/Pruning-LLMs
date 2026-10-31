@@ -2,21 +2,24 @@ import json
 import logging
 import os
 import sys
+from typing import Dict, Optional, Tuple
+
 import torch
 import torch.nn as nn
 from transformers import AutoConfig, AutoModel, AutoModelForCausalLM, AutoTokenizer, PreTrainedModel
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from safetensors import safe_open
 
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from data.diffusion_calibration import diffusion_loss
+
 logger = logging.getLogger(__name__)
 
 
 def _resolve_model_class(model_path: str, trust_remote_code: bool = True):
-    """
-    Resolve whether to use AutoModel or AutoModelForCausalLM based on the model's AutoConfig.
-    For diffusion backbones (e.g. DreamModel) where auto_map defines AutoModel but not
-    AutoModelForCausalLM, AutoModel is chosen to avoid ValueError.
-    """
     try:
         cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=trust_remote_code)
         auto_map = getattr(cfg, "auto_map", {})
@@ -30,7 +33,6 @@ def _resolve_model_class(model_path: str, trust_remote_code: bool = True):
 
 def _llada_compat_patches(model_path: str) -> None:
     """Apply compatibility shims for dynamic modeling code if needed."""
-    import json
     # Patch 0: Sanitize auto_map in local directory if AutoConfig and AutoModel point to different namespaces
     if os.path.isdir(model_path):
         cfg_path = os.path.join(model_path, "config.json")
@@ -273,3 +275,96 @@ def sanitize_auto_map(model_dir: str) -> None:
 
 # Output heads: LLaDA `model.transformer.ff_out` (same short name as the block MLP output), Dream / HF `lm_head`.
 _OUTPUT_HEAD_REGEX = r"(?:.*\.)?transformer\.ff_out|(?:.*\.)?lm_head"
+
+
+# ======================================================================== #
+#  Diffusion Masking & Loss                                                #
+# ======================================================================== #
+
+def masking_ratio(t: int, total_timesteps: int = 64) -> float:
+    """Ratio r(t) = t / T of tokens to mask at timestep t in [1, total_timesteps] (linear schedule)."""
+    return t / total_timesteps
+
+
+def mask_tokens(
+    input_ids: torch.Tensor,
+    mask_token_id: int,
+    t: int,
+    total_timesteps: int = 64,
+    generator: Optional[torch.Generator] = None,
+    protect_ends: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Corrupts clean token sequences by masking a fraction r(t) with mask_token_id.
+    protect_ends keeps the first and last position unmasked (Dream's convention).
+
+    Returns:
+        noisy_ids: corrupted tensor (B, L)
+        mask: boolean tensor (B, L) where True indicates masked positions
+    """
+    r = masking_ratio(t, total_timesteps)
+    rand = torch.rand(input_ids.shape, device=input_ids.device, generator=generator)
+    mask = rand < r
+    if protect_ends:
+        mask[:, 0] = False
+        mask[:, -1] = False
+
+    # Ensure at least 1 token is masked if r > 0 to avoid zero-loss degenerate batches
+    if r > 0 and not mask.any():
+        lo, hi = (1, input_ids.shape[1] - 1) if protect_ends else (0, input_ids.shape[1])
+        rand_idx = torch.randint(lo, hi, (input_ids.shape[0], 1), device=input_ids.device)
+        mask.scatter_(1, rand_idx, True)
+
+    noisy_ids = input_ids.clone()
+    noisy_ids[mask] = mask_token_id
+    return noisy_ids, mask
+
+
+def compute_diffusion_loss(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    mask_token_id: int,
+    total_timesteps: int = 64,
+    generator: Optional[torch.Generator] = None,
+    shift_logits: bool = False,
+    protect_ends: bool = False,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """
+    Samples diffusion timesteps uniformly t ~ U(1, T), applies masking, 
+    and computes Cross-Entropy loss strictly on the masked token positions.
+    """
+    batch_size, seq_len = input_ids.shape
+    device = input_ids.device
+
+    # Sample random timestep t for the batch (or per sequence)
+    # Sampling per-sequence gives richer gradient signals across timesteps
+    t_samples = torch.randint(1, total_timesteps + 1, (batch_size,), device=device, generator=generator)
+
+    noisy_batch = []
+    mask_batch = []
+    for b in range(batch_size):
+        t_val = int(t_samples[b].item())
+        seq = input_ids[b:b+1]
+        noisy_seq, mask_seq = mask_tokens(
+            seq,
+            mask_token_id=mask_token_id,
+            t=t_val,
+            total_timesteps=total_timesteps,
+            generator=generator,
+            protect_ends=protect_ends,
+        )
+        noisy_batch.append(noisy_seq)
+        mask_batch.append(mask_seq)
+
+    noisy_ids = torch.cat(noisy_batch, dim=0)
+    mask = torch.cat(mask_batch, dim=0)
+
+    loss = diffusion_loss(model, noisy_ids, input_ids, mask, shift_logits=shift_logits)
+
+    metrics = {
+        "loss": loss.item(),
+        "avg_t": t_samples.float().mean().item(),
+        "mask_ratio": mask.float().mean().item(),
+    }
+    return loss, metrics
+

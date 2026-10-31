@@ -4,10 +4,9 @@ LoRA Fine-tuning script for Pruned / Base LLaDA Diffusion Language Models.
 Supports:
 - Fine-tuning on a subset of C4, WikiText-2 or Alpaca (instruction data), or a balanced mixture
   (mixed = C4 + WikiText-2; mixed_alpaca = C4 + WikiText-2 + Alpaca).
-- Discrete diffusion training objective (loss evaluated strictly on [MASK] tokens).
 - Dynamic timestep sampling (t ~ U(1, T)) with the linear masking ratio r(t) = t / T.
 - PEFT LoRA parameter-efficient fine-tuning with configurable target modules and rank.
-- Mixed precision (bfloat16 / fp16), gradient accumulation, cosine LR scheduling with warmup.
+- Mixed precision (bfloat16 / fp16), cosine LR scheduling with warmup.
 - Validation evaluation and saving adapter checkpoints or merged model weights.
 """
 
@@ -40,12 +39,26 @@ from transformers import (
 )
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from peft import LoraConfig, get_peft_model, TaskType
-
+from peft.tuners.lora import LoraLayer
 from safetensors import safe_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # repo root, for `data`
 from data.diffusion_calibration import diffusion_loss  # noqa: E402
-from utils.model_utils import sanitize_auto_map  # noqa: E402
+from utils.dataloader_utils import (  # noqa: E402
+    DATASET_COMPONENTS,
+    TextSequenceDataset,
+    format_alpaca,
+    load_alpaca_samples,
+    load_c4_samples,
+    load_wikitext_samples,
+    prepare_data_loaders,
+)
+from utils.model_utils import (  # noqa: E402
+    compute_diffusion_loss,
+    mask_tokens,
+    masking_ratio,
+    sanitize_auto_map,
+)
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
@@ -88,27 +101,6 @@ def _llada_compat_patches(model_path: str) -> None:
                     except TypeError:
                         return orig(self)
                 model_cls.tie_weights = _safe_tie
-
-            # Gradient checkpointing shims for LLaDA
-            model_cls.supports_gradient_checkpointing = True
-
-            def _gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
-                self.gradient_checkpointing = True
-                try:
-                    strat_cls = get_class_from_dynamic_module("configuration_llada.ActivationCheckpointingStrategy", model_path)
-                    strategy = strat_cls.whole_layer if strat_cls is not None else "whole_layer"
-                except Exception:
-                    strategy = "whole_layer"
-                if hasattr(self, "model") and hasattr(self.model, "set_activation_checkpointing"):
-                    self.model.set_activation_checkpointing(strategy)
-
-            def _gradient_checkpointing_disable(self):
-                self.gradient_checkpointing = False
-                if hasattr(self, "model") and hasattr(self.model, "set_activation_checkpointing"):
-                    self.model.set_activation_checkpointing(None)
-
-            model_cls.gradient_checkpointing_enable = _gradient_checkpointing_enable
-            model_cls.gradient_checkpointing_disable = _gradient_checkpointing_disable
 
             # ── Support heterogeneous per-layer pruned intermediate sizes ── #
             layer_hidden_sizes = {}
@@ -175,307 +167,8 @@ def _llada_compat_patches(model_path: str) -> None:
     except Exception as e:
         logger.warning(f"Error applying LLaDA compat patches: {e}")
 
-
 # ======================================================================== #
-#  Diffusion Masking                                                       #
-# ======================================================================== #
-
-def masking_ratio(t: int, total_timesteps: int = 64) -> float:
-    """Ratio r(t) = t / T of tokens to mask at timestep t in [1, total_timesteps] (linear schedule)."""
-    return t / total_timesteps
-
-
-def mask_tokens(
-    input_ids: torch.Tensor,
-    mask_token_id: int,
-    t: int,
-    total_timesteps: int = 64,
-    generator: Optional[torch.Generator] = None,
-    protect_ends: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Corrupts clean token sequences by masking a fraction r(t) with mask_token_id.
-    protect_ends keeps the first and last position unmasked (Dream's convention).
-    
-    Returns:
-        noisy_ids: corrupted tensor (B, L)
-        mask: boolean tensor (B, L) where True indicates masked positions
-    """
-    r = masking_ratio(t, total_timesteps)
-    rand = torch.rand(input_ids.shape, device=input_ids.device, generator=generator)
-    mask = rand < r
-    if protect_ends:
-        mask[:, 0] = False
-        mask[:, -1] = False
-    
-    # Ensure at least 1 token is masked if r > 0 to avoid zero-loss degenerate batches
-    if r > 0 and not mask.any():
-        lo, hi = (1, input_ids.shape[1] - 1) if protect_ends else (0, input_ids.shape[1])
-        rand_idx = torch.randint(lo, hi, (input_ids.shape[0], 1), device=input_ids.device)
-        mask.scatter_(1, rand_idx, True)
-
-    noisy_ids = input_ids.clone()
-    noisy_ids[mask] = mask_token_id
-    return noisy_ids, mask
-
-
-def compute_diffusion_loss(
-    model: nn.Module,
-    input_ids: torch.Tensor,
-    mask_token_id: int,
-    total_timesteps: int = 64,
-    generator: Optional[torch.Generator] = None,
-    shift_logits: bool = False,
-    protect_ends: bool = False,
-) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """
-    Samples diffusion timesteps uniformly t ~ U(1, T), applies masking, 
-    and computes Cross-Entropy loss strictly on the masked token positions.
-    """
-    batch_size, seq_len = input_ids.shape
-    device = input_ids.device
-
-    # Sample random timestep t for the batch (or per sequence)
-    # Sampling per-sequence gives richer gradient signals across timesteps
-    t_samples = torch.randint(1, total_timesteps + 1, (batch_size,), device=device, generator=generator)
-
-    noisy_batch = []
-    mask_batch = []
-    for b in range(batch_size):
-        t_val = int(t_samples[b].item())
-        seq = input_ids[b:b+1]
-        noisy_seq, mask_seq = mask_tokens(
-            seq,
-            mask_token_id=mask_token_id,
-            t=t_val,
-            total_timesteps=total_timesteps,
-            generator=generator,
-            protect_ends=protect_ends,
-        )
-        noisy_batch.append(noisy_seq)
-        mask_batch.append(mask_seq)
-
-    noisy_ids = torch.cat(noisy_batch, dim=0)
-    mask = torch.cat(mask_batch, dim=0)
-
-    loss = diffusion_loss(model, noisy_ids, input_ids, mask, shift_logits=shift_logits)
-
-    metrics = {
-        "loss": loss.item(),
-        "avg_t": t_samples.float().mean().item(),
-        "mask_ratio": mask.float().mean().item(),
-    }
-    return loss, metrics
-
-
-# ======================================================================== #
-#  Datasets & Data Loaders                                                 #
-# ======================================================================== #
-
-class TextSequenceDataset(Dataset):
-    def __init__(self, token_chunks: List[torch.Tensor]):
-        self.token_chunks = token_chunks
-
-    def __len__(self) -> int:
-        return len(self.token_chunks)
-
-    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        return {"input_ids": self.token_chunks[idx]}
-
-
-def load_c4_samples(
-    num_samples: int,
-    seq_len: int,
-    tokenizer: Any,
-    split: str = "train",
-    seed: int = 42,
-) -> List[torch.Tensor]:
-    """Streams and chunks a subset of C4 dataset into fixed-length token sequences."""
-    logger.info(f"Loading {num_samples} samples from C4 ({split} split)...")
-    if split == "train":
-        data_file = "hf://datasets/allenai/c4/en/c4-train.00000-of-01024.json.gz"
-    else:
-        data_file = "hf://datasets/allenai/c4/en/c4-validation.00000-of-00008.json.gz"
-
-    dataset = load_dataset("json", data_files={split: data_file}, split=split, streaming=True)
-
-    chunks = []
-    buffer = []
-    for item in dataset:
-        text = item.get("text", "")
-        if not text.strip():
-            continue
-        tokens = tokenizer.encode(text, add_special_tokens=False)
-        buffer.extend(tokens)
-        while len(buffer) >= seq_len:
-            chunks.append(torch.tensor(buffer[:seq_len], dtype=torch.long))
-            buffer = buffer[seq_len:]
-            if len(chunks) >= num_samples:
-                break
-        if len(chunks) >= num_samples:
-            break
-
-    rng = random.Random(seed)
-    rng.shuffle(chunks)
-    logger.info(f"Loaded {len(chunks)} sequences from C4 ({split}).")
-    return chunks
-
-
-def load_wikitext_samples(
-    num_samples: int,
-    seq_len: int,
-    tokenizer: Any,
-    split: str = "train",
-    seed: int = 42,
-) -> List[torch.Tensor]:
-    """Loads and chunks a subset of WikiText-2 into fixed-length token sequences."""
-    logger.info(f"Loading {num_samples} samples from WikiText-2 ({split} split)...")
-    dataset = load_dataset("wikitext", "wikitext-2-raw-v1", split=split)
-
-    buffer = []
-    for text in dataset["text"]:
-        if text.strip():
-            tokens = tokenizer.encode(text, add_special_tokens=False)
-            buffer.extend(tokens)
-
-    chunks = []
-    total_tokens = len(buffer)
-    if total_tokens > seq_len:
-        rng = random.Random(seed)
-        # Random non-overlapping or sampled windows
-        max_start = total_tokens - seq_len
-        step = max(1, max_start // max(num_samples, 1))
-        starts = list(range(0, max_start, step))[:num_samples]
-        for start_idx in starts:
-            chunks.append(torch.tensor(buffer[start_idx : start_idx + seq_len], dtype=torch.long))
-
-    rng = random.Random(seed)
-    rng.shuffle(chunks)
-    logger.info(f"Loaded {len(chunks)} sequences from WikiText-2 ({split}).")
-    return chunks
-
-
-ALPACA_PROMPT_WITH_INPUT = (
-    "Below is an instruction that describes a task, paired with an input that provides further context. "
-    "Write a response that appropriately completes the request.\n\n"
-    "### Instruction:\n{instruction}\n\n### Input:\n{input}\n\n### Response:\n{output}"
-)
-ALPACA_PROMPT_NO_INPUT = (
-    "Below is an instruction that describes a task. "
-    "Write a response that appropriately completes the request.\n\n"
-    "### Instruction:\n{instruction}\n\n### Response:\n{output}"
-)
-ALPACA_VAL_RECORDS = 3000          # records held out of training for validation (Alpaca has only a train split)
-
-
-def format_alpaca(record: Dict[str, str]) -> str:
-    """Standard Stanford-Alpaca prompt + response as one text."""
-    template = ALPACA_PROMPT_WITH_INPUT if (record.get("input") or "").strip() else ALPACA_PROMPT_NO_INPUT
-    return template.format(instruction=record["instruction"], input=record.get("input", ""), output=record["output"])
-
-
-def load_alpaca_samples(
-    num_samples: int,
-    seq_len: int,
-    tokenizer: Any,
-    split: str = "train",
-    seed: int = 42,
-    dataset_name: str = "tatsu-lab/alpaca",
-) -> List[torch.Tensor]:
-    """
-    Packs Alpaca instruction/response pairs into fixed-length token sequences, like the C4 / WikiText loaders:
-    each record is formatted with the standard Alpaca template, terminated with the EOS token, and the stream is
-    cut into `seq_len` chunks (so one chunk holds many examples).  Diffusion training then masks tokens anywhere in
-    the chunk.  Records are shuffled with `seed`; the last ALPACA_VAL_RECORDS form the validation pool, the rest the
-    training pool, so the two never share a record.
-    """
-    logger.info(f"Loading {num_samples} packed sequences from Alpaca '{dataset_name}' ({split} pool)...")
-    records = list(load_dataset(dataset_name, split="train"))
-    random.Random(seed).shuffle(records)
-    held_out = min(ALPACA_VAL_RECORDS, max(len(records) // 10, 1))
-    pool = records[-held_out:] if split in ("validation", "test") else records[:-held_out]
-
-    eos = getattr(tokenizer, "eos_token_id", None)
-    chunks, buffer = [], []
-    for rec in pool:
-        buffer.extend(tokenizer.encode(format_alpaca(rec), add_special_tokens=False))
-        if eos is not None:
-            buffer.append(eos)
-        while len(buffer) >= seq_len and len(chunks) < num_samples:
-            chunks.append(torch.tensor(buffer[:seq_len], dtype=torch.long))
-            buffer = buffer[seq_len:]
-        if len(chunks) >= num_samples:
-            break
-    if len(chunks) < num_samples:
-        logger.warning(f"Alpaca ({split} pool) yielded only {len(chunks)} of the {num_samples} requested sequences.")
-    random.Random(seed).shuffle(chunks)
-    logger.info(f"Loaded {len(chunks)} sequences from Alpaca ({split}).")
-    return chunks
-
-
-DATASET_COMPONENTS = {
-    "c4": ["c4"],
-    "wikitext2": ["wikitext2"],
-    "alpaca": ["alpaca"],
-    "mixed": ["c4", "wikitext2"],
-    "mixed_alpaca": ["c4", "wikitext2", "alpaca"],
-}
-
-
-def prepare_data_loaders(
-    dataset_name: str,
-    num_c4_samples: int,
-    num_wiki_samples: int,
-    seq_len: int,
-    batch_size: int,
-    tokenizer: Any,
-    seed: int = 42,
-    num_eval_samples: int = 128,
-    num_alpaca_samples: int = 1000,
-    alpaca_name: str = "tatsu-lab/alpaca",
-) -> Tuple[DataLoader, DataLoader]:
-    """
-    Prepares training and validation DataLoaders for C4, WikiText-2, Alpaca or a mixture of them
-    (see DATASET_COMPONENTS).  The validation budget `num_eval_samples` is split evenly over the components.
-    """
-    if dataset_name not in DATASET_COMPONENTS:
-        raise ValueError(f"unknown dataset '{dataset_name}'; choose from {list(DATASET_COMPONENTS)}")
-    components = DATASET_COMPONENTS[dataset_name]
-    n_val = num_eval_samples // len(components)
-    train_chunks = []
-    val_chunks = []
-
-    if "c4" in components:
-        train_chunks.extend(load_c4_samples(num_c4_samples, seq_len, tokenizer, split="train", seed=seed))
-        val_chunks.extend(load_c4_samples(n_val, seq_len, tokenizer, split="validation", seed=seed))
-
-    if "wikitext2" in components:
-        train_chunks.extend(load_wikitext_samples(num_wiki_samples, seq_len, tokenizer, split="train", seed=seed))
-        val_chunks.extend(load_wikitext_samples(n_val, seq_len, tokenizer, split="test", seed=seed))
-
-    if "alpaca" in components:
-        train_chunks.extend(load_alpaca_samples(num_alpaca_samples, seq_len, tokenizer, split="train",
-                                                seed=seed, dataset_name=alpaca_name))
-        val_chunks.extend(load_alpaca_samples(n_val, seq_len, tokenizer, split="validation",
-                                              seed=seed, dataset_name=alpaca_name))
-
-    rng = random.Random(seed)
-    rng.shuffle(train_chunks)
-    rng.shuffle(val_chunks)
-
-    logger.info(f"Total training samples: {len(train_chunks)} | Total validation samples: {len(val_chunks)}")
-
-    train_dataset = TextSequenceDataset(train_chunks)
-    val_dataset = TextSequenceDataset(val_chunks)
-
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, drop_last=True)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
-
-    return train_loader, val_loader
-
-
-# ======================================================================== #
-#  Evaluation Routine                                                      #
+#  Evaluation Routine                                                                                                                      #
 # ======================================================================== #
 
 @torch.no_grad()
@@ -509,13 +202,13 @@ def evaluate(
         total_batches += 1
 
     avg_loss = total_loss / max(total_batches, 1)
-    ppl = math.exp(min(avg_loss, 100))  # guard against overflow
+    ppl = math.exp(min(avg_loss, 100)) 
 
     return {"val_loss": avg_loss, "val_perplexity": ppl}
 
 
 # ======================================================================== #
-#  Main Training Routine                                                   #
+#  Main Training Routine                                                                                                                #
 # ======================================================================== #
 
 def build_parser() -> argparse.ArgumentParser:
@@ -573,12 +266,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--merge_and_save", action="store_true", help="Merge LoRA weights and save standalone model")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu", help="Device to use")
-    parser.add_argument("--fp16", action="store_true", help="Use float16 precision")
     parser.add_argument("--bf16", action="store_true", default=True, help="Use bfloat16 precision (recommended)")
 
-    # Memory-saving option
-    parser.add_argument("--gradient_checkpointing", action="store_true", default=False,
-                        help="Enable gradient checkpointing to trade compute for memory")
 
     parser.add_argument("--lora_output_head", action=argparse.BooleanOptionalAction, default=True,
                         help="Also put LoRA on the (unpruned) output head (LLaDA transformer.ff_out / lm_head); "
@@ -598,23 +287,12 @@ def parse_args():
 
 # Output head outside the blocks: LLaDA `transformer.ff_out`, Dream `lm_head`
 _OUTPUT_HEAD_REGEX = r".*(?:transformer\.ff_out|lm_head)"
-
-
-def lora_target_regex(names: List[str], output_head: bool = False) -> str:
-    """
-    PEFT regex matching the named linears inside the transformer blocks, plus the output head if `output_head`.
-    LLaDA's output head is also called `ff_out`, so a bare name list would put LoRA on the head implicitly; the
-    regex keeps that an explicit choice.
-    """
-    blocks = r".*\.(?:blocks|layers)\.\d+\.(?:\w+\.)?(?:" + "|".join(re.escape(n) for n in names) + ")"
-    return f"{blocks}|{_OUTPUT_HEAD_REGEX}" if output_head else blocks
-
-
-# Attention projections whose pruned OUTPUT channels are all-zero rows (q/k/v) vs whose pruned INPUT channels are
-# all-zero columns (the output projection): LLaDA calls it `attn_out`, Dream `o_proj`.
 _ATTN_ROW_PRUNED = ("q_proj", "k_proj", "v_proj")
 _ATTN_COL_PRUNED = ("attn_out", "o_proj")
 
+def lora_target_regex(names: List[str], output_head: bool = False) -> str:
+    blocks = r".*\.(?:blocks|layers)\.\d+\.(?:\w+\.)?(?:" + "|".join(re.escape(n) for n in names) + ")"
+    return f"{blocks}|{_OUTPUT_HEAD_REGEX}" if output_head else blocks
 
 def mask_pruned_attention_lora(model) -> Dict[str, Tuple[str, torch.Tensor]]:
     """
@@ -624,12 +302,7 @@ def mask_pruned_attention_lora(model) -> Dict[str, Tuple[str, torch.Tensor]]:
     dW = B @ A, with B (d_out x r) and A (r x d_in):
       q/k/v      : zero the rows of B of the pruned output channels (and mask their gradient);
       attn_out   : zero the columns of A of the pruned input channels (and mask their gradient).
-    lora_B starts at zero and masked gradients leave it untouched under AdamW.  The input of a pruned attn_out column is
-    exactly zero as long as the matching v_proj row is (no attention biases, or a zeroed bias on the pruned rows).
-
-    Returns {module name -> ("row" | "col", pruned mask)}, for verify_pruned_attention_zero after merging.
     """
-    from peft.tuners.lora import LoraLayer
     masks: Dict[str, Tuple[str, torch.Tensor]] = {}
     for name, mod in model.named_modules():
         if not isinstance(mod, LoraLayer):
@@ -642,13 +315,13 @@ def mask_pruned_attention_lora(model) -> Dict[str, Tuple[str, torch.Tensor]]:
         if short in _ATTN_ROW_PRUNED:
             pruned = (w.abs().sum(dim=1) == 0)
             target, kind = mod.lora_B[adapter].weight, "row"
-            keep = (~pruned).to(target.dtype).unsqueeze(1)           # (d_out, 1), broadcasts over rank
+            keep = (~pruned).to(target.dtype).unsqueeze(1)
             with torch.no_grad():
                 target[pruned] = 0
         else:
             pruned = (w.abs().sum(dim=0) == 0)
             target, kind = mod.lora_A[adapter].weight, "col"
-            keep = (~pruned).to(target.dtype).unsqueeze(0)           # (1, d_in), broadcasts over rank
+            keep = (~pruned).to(target.dtype).unsqueeze(0)
             with torch.no_grad():
                 target[:, pruned] = 0
         target.register_hook(lambda grad, keep=keep.to(target.device): grad * keep)
@@ -658,7 +331,6 @@ def mask_pruned_attention_lora(model) -> Dict[str, Tuple[str, torch.Tensor]]:
     if n_pruned == 0:
         logger.warning("No all-zero attention rows/columns found: the model has no pruned attention, so nothing was masked.")
     return masks
-
 
 def verify_pruned_attention_zero(merged_model, masks: Dict[str, Tuple[str, torch.Tensor]]) -> int:
     """Count pruned attention channels that are no longer exactly zero in the merged model (expected: 0)."""
@@ -677,7 +349,6 @@ def verify_pruned_attention_zero(merged_model, masks: Dict[str, Tuple[str, torch
     else:
         logger.info("Verified: every pruned attention row/column is still exactly zero in the merged model.")
     return bad
-
 
 def main():
     args = parse_args()
@@ -709,7 +380,6 @@ def main():
     logger.info(f"Loading base model from {args.model_name_or_path}...")
     _llada_compat_patches(args.model_name_or_path)
 
-    # Use 'dtype' for transformers 5+, fallback to 'torch_dtype' for older versions
     load_kwargs: Dict[str, Any] = {
         "trust_remote_code": True,
     }
@@ -721,7 +391,7 @@ def main():
     except Exception:
         load_kwargs["torch_dtype"] = dtype
 
-    load_kwargs["device_map"] = {"": device}   # HF handles placement
+    load_kwargs["device_map"] = {"": device}
 
     base_model = AutoModelForCausalLM.from_pretrained(
         args.model_name_or_path,
@@ -736,19 +406,6 @@ def main():
     logger.info(f"Applying LoRA to target modules: {target_modules}"
                 + (" + output head" if args.lora_output_head else " (output head excluded)"))
 
-    if args.gradient_checkpointing:
-        try:
-            if hasattr(base_model, "gradient_checkpointing_enable"):
-                base_model.gradient_checkpointing_enable()
-                logger.info("Gradient checkpointing enabled.")
-            elif hasattr(base_model, "model") and hasattr(base_model.model, "set_activation_checkpointing"):
-                base_model.model.set_activation_checkpointing("whole_layer")
-                logger.info("LLaDA native activation checkpointing enabled.")
-        except Exception as exc:
-            logger.warning(f"Could not enable gradient checkpointing: {exc}. Proceeding without it.")
-
-        if hasattr(base_model, "enable_input_require_grads"):
-            base_model.enable_input_require_grads()
 
     lora_config = LoraConfig(
         r=args.lora_r,

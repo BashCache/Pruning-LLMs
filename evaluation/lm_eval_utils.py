@@ -6,11 +6,12 @@ import json
 import logging
 import math
 import os
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
+
+import lm_eval
 
 logger = logging.getLogger(__name__)
 
-# Tasks that keep lm-eval's own built-in few-shot setting (gsm8k: 5 shots).  Everything else is zero-shot.
 BUILTIN_FEWSHOT_TASKS = ("gsm8k",)
 
 def _num(v):
@@ -32,7 +33,7 @@ def extract_task_metrics(task_results: dict) -> Dict[str, float]:
                 filt = filt.replace("-", "_")
                 label = f"{base}_stderr_{filt}_{task}" if is_err else f"{base}_{filt}_{task}"
             out[label] = val
-        if f"acc_{task}" not in out and "acc" in metrics and _num(metrics["acc"]) is not None:   # older lm-eval layout
+        if f"acc_{task}" not in out and "acc" in metrics and _num(metrics["acc"]) is not None:
             out[f"acc_{task}"] = float(metrics["acc"])
     return out
 
@@ -54,16 +55,7 @@ def _merge_results(a: dict, b: dict) -> dict:
 
 def evaluate_tasks(model, tasks: List[str], limit: Optional[int] = None, model_args: Optional[str] = None,
                    log_samples: bool = False, simple_evaluate=None) -> dict:
-    """
-    lm-eval evaluation with the repo's few-shot policy: gsm8k keeps lm-eval's built-in 5 shots, every other task
-    is evaluated zero-shot (num_fewshot=0 is passed explicitly, which would otherwise also override gsm8k's 5).
-
-    The two groups are separate lm_eval.simple_evaluate calls and their result dicts are merged; with only one group
-    present it is a single call, exactly as before.  `model` may be an LM object or a registered model name
-    (then `model_args` is passed along).  The resulting "n-shot" entry records what was actually used.
-    """
     if simple_evaluate is None:
-        import lm_eval
         simple_evaluate = lm_eval.simple_evaluate
     tasks = list(tasks)
     groups = [
@@ -83,23 +75,19 @@ def evaluate_tasks(model, tasks: List[str], limit: Optional[int] = None, model_a
         logger.info(f"n-shot per task: {merged.get('n-shot', {})}")
     return merged
 
-
 def evaluate_tasks_each(model, tasks: List[str], limit: Optional[int] = None, output_path: Optional[str] = None,
-                        results: Optional[Dict[str, float]] = None) -> dict:
-    """
-    Evaluate the tasks one at a time, in the given order, and report each task the moment it finishes: all of its
-    metrics are logged, copied into the flat `results` dict (if given), and the lm-eval result so far is written to
-    `output_path` (if given).  Each task goes through evaluate_tasks, so the few-shot policy is unchanged
-    (gsm8k keeps its built-in 5 shots, every other task is zero-shot).  Returns the merged lm-eval result.
-    """
+                        results: Optional[Dict[str, float]] = None, simple_evaluate=None,
+                        on_task: Optional[Callable[[str, Dict[str, float]], None]] = None) -> dict:
     merged: Optional[dict] = None
     for i, task in enumerate(tasks, 1):
-        res = evaluate_tasks(model, [task], limit=limit)
+        res = evaluate_tasks(model, [task], limit=limit, simple_evaluate=simple_evaluate)
         merged = res if merged is None else _merge_results(merged, res)
         flat = extract_task_metrics(res)
-        flat.setdefault(f"acc_{task}", headline(flat, task))     # strict-match for GSM8K, acc otherwise
+        flat.setdefault(f"acc_{task}", headline(flat, task))
         if results is not None:
             results.update(flat)
+        if on_task is not None:
+            on_task(task, flat)
         logger.info(f"[{i}/{len(tasks)}] {task}: acc/em={flat[f'acc_{task}']:.4f}")
         for name, val in flat.items():
             if name != f"acc_{task}":

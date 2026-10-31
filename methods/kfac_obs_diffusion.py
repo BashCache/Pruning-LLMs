@@ -2,12 +2,11 @@
 kfac_obs_diffusion.py
 =====================
 Kronecker-Factored Optimal Brain Surgeon (KFAC-OBS) Structural Pruner
-for Discrete Diffusion Language Models (LLaDA and compatible architectures).
+for Discrete Diffusion Language Models.
 
 Theory
 ------
-Unlike KFAC-OBD which uses diagonal Kronecker approximations, KFAC-OBS computes
-the exact OBS saliency and weight reconstruction using the full Kronecker-factored
+KFAC-OBS computes the exact OBS saliency and weight reconstruction using the full Kronecker-factored
 inverse Hessian.
 
 The Fisher / Gauss-Newton Hessian for a Linear layer W (d_out x d_in) is:
@@ -82,7 +81,7 @@ logger = logging.getLogger(__name__)
 
 
 # ======================================================================== #
-#  Timestep weighting helpers                                               #
+#  Timestep weighting helpers                                                                                                     #
 # ======================================================================== #
 
 def _build_timestep_weights(
@@ -111,7 +110,7 @@ def _build_timestep_weights(
             w[t] = math.exp(-2.0 * float(t) / T_max)
         elif tag == "cosine_decay":
             w[t] = 0.5 * (1.0 + math.cos(math.pi * float(t) / T_max))
-        elif tag in ("log_decay", "log_weighted", "weighted", "log"):
+        elif tag in ("log_decay", "log_weighted"):
             log_T  = math.log(T_total) if T_total > 1 else 1.0
             t_term = max(1.0, float(T_total - t + 1))
             w[t]   = alpha_min + ((alpha_max - alpha_min) / log_T) * math.log(t_term)
@@ -125,7 +124,7 @@ def _build_timestep_weights(
 
 
 # ======================================================================== #
-#  Exact K-FAC OBS score + weight reconstruction                            #
+#  Exact K-FAC OBS score + weight reconstruction                                                               #
 # ======================================================================== #
 
 def _safe_inv(M: torch.Tensor, damp: float) -> torch.Tensor:
@@ -225,7 +224,7 @@ def _obs_reconstruct_cols(
 
 
 # ======================================================================== #
-#  KFAC-OBS Pruner                                                           #
+#  KFAC-OBS Pruner                                                                                                                              #
 # ======================================================================== #
 
 @registry.register("kfac_obs_diffusion")
@@ -301,7 +300,7 @@ class KFACOBSDiffusionPruner(BasePruner):
         return float(self._get_arg("sparsity", self._get_arg("target_sparsity", 0.3)))
 
     # ------------------------------------------------------------------ #
-    #  Step 1 – Prepare                                                    #
+    #  Step 1 – Prepare                                                 #
     # ------------------------------------------------------------------ #
     def prepare(self) -> None:
         self.model.eval()
@@ -356,7 +355,7 @@ class KFACOBSDiffusionPruner(BasePruner):
         self.score_dir = os.path.abspath(score_dir) if score_dir else None
 
     # ------------------------------------------------------------------ #
-    #  Step 2 – Collect                                                    #
+    #  Step 2 – Collect                                                 #
     # ------------------------------------------------------------------ #
     def collect(self, calibration_loader) -> None:
         logger.info("  [KFAC-OBS] Collecting K-FAC statistics across timesteps ...")
@@ -513,9 +512,9 @@ class KFACOBSDiffusionPruner(BasePruner):
 
         return scores
 
-    # ------------------------------------------------------------------ #
-    #  Step 4 – Apply pruning with OBS weight reconstruction              #
-    # ------------------------------------------------------------------ #
+    # ---------------------------------------------------------------------------------------------------- #
+    #  Step 4 – Apply pruning with OBS weight reconstruction            #
+    # ---------------------------------------------------------------------------------------------------- #
     def apply_pruning(
         self,
         scores  : Dict[str, torch.Tensor],
@@ -527,7 +526,7 @@ class KFACOBSDiffusionPruner(BasePruner):
         Units are pruned in ascending saliency order (greedy OBS).  After each
         pruned row/column, surviving weights are updated to absorb the damage.
 
-        Coupling logic (MLP geometric/harmonic/sum, head/channel attention)
+        Coupling logic (MLP geometric/arithmetic/sum, head/channel attention)
         determines which units share a mask; OBS reconstruction is then applied
         independently within each projection matrix.
         """
@@ -550,10 +549,6 @@ class KFACOBSDiffusionPruner(BasePruner):
                 avg_u = torch.stack(u_scores_1d).mean(0)
                 avg_d = torch.stack(d_scores_1d).mean(0)
                 coupled = torch.sqrt(torch.clamp(avg_u * avg_d, min=1e-12))
-            elif coupling_mode == "harmonic":
-                avg_u = torch.stack(u_scores_1d).mean(0)
-                avg_d = torch.stack(d_scores_1d).mean(0)
-                coupled = (2.0 * avg_u * avg_d) / (avg_u + avg_d + 1e-12)
             else:
                 avg_u = torch.stack(u_scores_1d).mean(0)
                 avg_d = torch.stack(d_scores_1d).mean(0)
@@ -753,13 +748,7 @@ class KFACOBSDiffusionPruner(BasePruner):
             logger.info(f"  [KFAC-OBS] {name} (OBS fallback): pruned to {(~mask_2d).float().mean():.1%} sparsity")
 
     # ------------------------------------------------------------------ #
-    #  Step 5 – Post-process                                              #
-    # ------------------------------------------------------------------ #
-    def post_process(self) -> None:
-        pass
-
-    # ------------------------------------------------------------------ #
-    #  Step 6 – Cleanup                                                   #
+    #  Step 5 – Cleanup                                                   #
     # ------------------------------------------------------------------ #
     def cleanup(self) -> None:
         self._kfac_store.clear()

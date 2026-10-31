@@ -26,23 +26,23 @@ from tqdm import tqdm
 from transformers import AutoModel, AutoTokenizer, get_cosine_schedule_with_warmup, set_seed
 from peft import LoraConfig, get_peft_model, TaskType
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # repo root, for `data` and `utils`
-from diffusion_eval_and_vis.eval_dream import DREAM_MASK_TOKEN_ID_DEFAULT  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from evaluation.eval_dream import DREAM_MASK_TOKEN_ID_DEFAULT  # noqa: E402
 from utils.dream_utils import dream_compat_patches  # noqa: E402
+from utils.model_utils import compute_diffusion_loss  # noqa: E402
+from utils.dataloader_utils import prepare_data_loaders  # noqa: E402
 from utils.finetune_llada_lora import (  # noqa: E402
     build_parser,
     lora_target_regex,
     mask_pruned_attention_lora,
     verify_pruned_attention_zero,
-    compute_diffusion_loss,
     evaluate,
-    prepare_data_loaders,
     sanitize_auto_map,
 )
 
 logger = logging.getLogger(__name__)
 
-DREAM_LORA_TARGETS = "gate_proj,up_proj,down_proj"   # MLP only
+DREAM_LORA_TARGETS = "gate_proj,up_proj,down_proj"
 DREAM_LOSS_KW = dict(shift_logits=True, protect_ends=True)
 
 
@@ -83,9 +83,8 @@ def main():
     # 2. Base model
     logger.info(f"Loading base model from {args.model_name_or_path}...")
     load_kwargs: Dict[str, Any] = {"trust_remote_code": True, "device_map": {"": device}}
-    # 'dtype' for transformers 5+, 'torch_dtype' for older versions
     load_kwargs["dtype" if int(transformers.__version__.split(".")[0]) >= 5 else "torch_dtype"] = dtype
-    dream_compat_patches(args.model_name_or_path)   # no-op unless the checkpoint has per-layer MLP widths (shrunk model)
+    dream_compat_patches(args.model_name_or_path)
     base_model = AutoModel.from_pretrained(args.model_name_or_path, **load_kwargs)
     base_model.config.use_cache = False
 
@@ -96,13 +95,13 @@ def main():
     logger.info(f"Applying LoRA to target modules: {target_modules}"
                 + (" + output head" if args.lora_output_head else " (output head excluded)"))
 
-    if args.gradient_checkpointing:
+    if getattr(args, "gradient_checkpointing", False):
         try:
             base_model.gradient_checkpointing_enable()
             logger.info("Gradient checkpointing enabled.")
         except Exception as exc:
             logger.warning(f"Could not enable gradient checkpointing: {exc}. Proceeding without it.")
-        base_model.enable_input_require_grads()   # frozen embeddings otherwise cut the checkpointed graph
+        base_model.enable_input_require_grads()
 
     lora_config = LoraConfig(
         r=args.lora_r,

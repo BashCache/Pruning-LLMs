@@ -1,0 +1,12 @@
+# Everything except torch, pinned to the versions in the local .venv.
+# torch is installed separately from the cu128 index (Blackwell / RTX PRO 6000 needs >= 2.7, CUDA 12.8).
+transformers==4.47.1
+tokenizers==0.21.4
+accelerate==1.14.0
+datasets==5.0.1
+huggingface_hub==0.36.2
+lm_eval==0.4.12
+safetensors==0.8.0
+numpy==2.5.2
+tqdm==4.70.0
+pytest

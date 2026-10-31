@@ -27,10 +27,10 @@ class TimestepKFACStats:
     """
     def __init__(self, device: torch.device):
         self.device    = device
-        self.diag_A    : Optional[torch.Tensor] = None   # (d_in,)
-        self.diag_WAW  : Optional[torch.Tensor] = None   # (d_out,)
-        self.diag_G    : Optional[torch.Tensor] = None   # (d_out,)
-        self.diag_WtGW : Optional[torch.Tensor] = None   # (d_in,)
+        self.diag_A    : Optional[torch.Tensor] = None  
+        self.diag_WAW  : Optional[torch.Tensor] = None
+        self.diag_G    : Optional[torch.Tensor] = None
+        self.diag_WtGW : Optional[torch.Tensor] = None
         self.n_tokens  : int                    = 0
 
     def accumulate_forward(self, inp: torch.Tensor, out: torch.Tensor) -> None:
@@ -96,13 +96,11 @@ class FullMatrixKFACStats:
       - G   : (1/N) g^T g    shape (d_out, d_out)   -- output gradient covariance
 
     Memory footprint: d_in^2 + d_out^2 floats per layer per timestep.
-    For d=4096: ~64 MB per matrix.  Use with caution (aggregate across
-    timesteps before storing, or limit num_timesteps).
     """
     def __init__(self, device: torch.device):
         self.device   = device
-        self.A        : Optional[torch.Tensor] = None   # (d_in,  d_in)
-        self.G        : Optional[torch.Tensor] = None   # (d_out, d_out)
+        self.A        : Optional[torch.Tensor] = None 
+        self.G        : Optional[torch.Tensor] = None
         self.n_tokens : int                    = 0
 
     def accumulate_forward(self, inp: torch.Tensor) -> None:
@@ -146,10 +144,9 @@ class FullMatrixKFACStats:
 class DiffusionKFACCollector:
     """
     Registers forward and backward hooks on all target Linear layers
-    of a discrete diffusion language model (e.g. LLaDA Transformer).
+    of a discrete diffusion language model.
 
-    Set full_matrix=True to accumulate full A and G covariance matrices
-    (required for K-FAC OBS weight reconstruction) instead of only diagonals.
+    Set full_matrix=True to accumulate full A and G covariance matrices.
     Statistics are aggregated across ALL timesteps into a single matrix pair
     to keep memory manageable.
     """
@@ -213,9 +210,6 @@ class DiffusionKFACCollector:
             h.remove()
         self._hooks.clear()
 
-    # ------------------------------------------------------------------ #
-    #  Hook factories                                                       #
-    # ------------------------------------------------------------------ #
     def _fwd_hook(self, name: str):
         def hook(module, inp, out):
             t = self._current_t
@@ -248,8 +242,4 @@ class DiffusionKFACCollector:
         return result
 
     def get_full_matrices(self) -> Dict[str, Dict[str, Optional[torch.Tensor]]]:
-        """
-        Returns {layer_name: {"A": tensor(d_in,d_in), "G": tensor(d_out,d_out)}}
-        Only populated when full_matrix=True.
-        """
         return {name: stats.finalise() for name, stats in self._full_stats.items()}

@@ -3,7 +3,6 @@ from typing import Optional, List, Dict, Any
 from enum import Enum
 
 class SparsityType(Enum):
-    UNSTRUCTURED  = "unstructured"
     STRUCTURED    = "structured"
     SEMI_STRUCTURED = "semi_structured" 
 
@@ -22,19 +21,11 @@ class CalibrationConfig:
 
 @dataclass
 class SparsityConfig:
-    sparsity_type     : SparsityType  = SparsityType.UNSTRUCTURED
+    sparsity_type     : SparsityType  = SparsityType.STRUCTURED
     scope             : SparsityScope = SparsityScope.GLOBAL
     target_sparsity   : float         = 0.5
     layer_sparsity_map: Dict[str, float] = field(default_factory=dict)
-    structured_dim    : int           = 0      # 0 = row, 1 = col
-
-@dataclass
-class EvalConfig:
-    datasets  : List[str]    = field(default_factory=lambda: ["wikitext2", "c4"])
-    tasks     : List[str]    = field(default_factory=lambda: ["piqa", "hellaswag"])
-    seq_len   : int          = 2048
-    batch_size: int          = 8
-    limit     : Optional[int] = None  
+    structured_dim    : int           = 0   
 
 @dataclass
 class PruningConfig:
@@ -45,10 +36,9 @@ class PruningConfig:
     # Sub-configs
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
     sparsity   : SparsityConfig    = field(default_factory=SparsityConfig)
-    eval       : EvalConfig        = field(default_factory=EvalConfig)
 
     # Layer selection
-    layers_to_prune: List[str] = field(default_factory=list)   # empty = all
+    layers_to_prune: List[str] = field(default_factory=list) 
     layers_to_skip : List[str] = field(default_factory=list)
 
     # Method-specific pass-through kwargs
