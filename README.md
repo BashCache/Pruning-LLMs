@@ -15,16 +15,7 @@ Steps 1, 2 and 4 are covered below. Step 3 is only mentioned where its output (a
 
 ## 0. Environment
 
-Pinned in `requirements.txt` (the important ones):
-
-| Package | Version |
-|---|---|
-| torch | 2.6.0 (cu124) |
-| transformers | **4.47.1** |
-
-Dream's remote modeling code needs transformers 4.47.1. Under transformers 5.x it fails or loads incorrectly. Install the requirements into a fresh venv and run all commands from the repo root.
-
-The scripts need a CUDA GPU. Models are loaded in bfloat16 by default (about 15–16 GB of weights).
+Run `pip install -r requirements.txt`
 
 | Model | Hugging Face id |
 |---|---|
@@ -68,11 +59,10 @@ Lower `--cal_batch_size` if you run out of GPU memory (the gradients of all para
 | Argument | Default | Description |
 |---|---|---|
 | `--model` | *(required)* | HF id or local path of the LLaDA checkpoint. |
-| `--method` | `kfac_obd_diffusion` | `kfac_obd_diffusion`: independent noise sampling per timestep (default, use this). `kfac_obs_diffusion`: full Kronecker-factored OBS with weight reconstruction (needs very large host RAM; see the note below). `kfac_obd_iterative`: multi-round prune, recollect, prune. |
+| `--method` | `kfac_obd_diffusion` | `kfac_obd_diffusion`: independent noise sampling per timestep (default, use this). `kfac_obs_diffusion`: full Kronecker-factored OBS with weight reconstruction. `kfac_obd_iterative`: multi-round prune, recollect, prune. |
 | `--output_dir` | `./diffusion_kfac` | Where the store and scores are written. |
 | `--device` | `cuda` | `cuda` or `cpu`. |
 | `--dtype` | `bfloat16` | `float32`, `float16` or `bfloat16`. |
-| `--trust_remote_code` | on | Needed for LLaDA's remote code. |
 
 **Calibration data**
 
@@ -96,9 +86,9 @@ Lower `--cal_batch_size` if you run out of GPU memory (the gradients of all para
 
 | Argument | Default | Description |
 |---|---|---|
-| `--agg_method` | `sum` | How per-timestep scores are combined: `sum`, `mean`, `inv_linear`, `inv_quadratic`, `exp_decay`, `cosine_decay`, `log_decay`, `snr`, or `*_mean_plus_std`. |
+| `--agg_method` | `sum` | How per-timestep scores are combined: `sum`, `mean`, `inv_linear`, `inv_quadratic`, `snr`, or `*_mean_plus_std`. |
 | `--alpha_min`, `--alpha_max` | `0.0`, `1.0` | End weights for `log_decay`. |
-| `--mv_lambda` | `0.5` | λ for the `mean_plus_std` / `mean_minus_std` hybrids. |
+| `--mv_lambda` | `0.5` | λ for the `mean_plus_std` |
 
 **K-FAC and storage**
 
@@ -253,7 +243,7 @@ python compare_pruning_strategies_dream.py \
 | `--global_sparsity` | none | Global target; overrides `--sparsity`. |
 | `--total_timesteps` | `1000` | `T` used by the weighting schedules; keep equal to the collection value. |
 | `--strategies` | all | Subset of strategy names to run. |
-| `--coupling_mode` | `geometric` | How MLP up/gate and down scores are combined into one score per channel: `arithmetic`, `geometric`, `sum`. |
+| `--coupling_mode` | `sum` | How MLP up/gate and down scores are combined into one score per channel: `average`, `geometric` |
 | `--attn_coupling_mode` | `head` | `head` (whole heads, GQA-aware), `channel` (coupled channels across Q/K/V/O), `none` (each projection pruned independently). On Dream `channel` is invalid with grouped-query attention and falls back to `head`. |
 | `--layers_to_prune` | all | Substring patterns. |
 | `--layers_to_skip` | none | Substring patterns to keep dense (for example `--layers_to_skip attn_out`). |
@@ -318,13 +308,6 @@ python evaluation/eval_diffusion.py \
     --output_path llada_30_ft_results.json
 ```
 
-```bash
-# tasks only, no perplexity
-python evaluation/eval_diffusion.py --model <path> --skip_ppl \
-    --tasks arc_easy winogrande piqa arc_challenge hellaswag boolq gsm8k \
-    --output_path results.json
-```
-
 | Argument | Default | Description |
 |---|---|---|
 | `--model` | *(required)* | HF id or local path. Shrunk checkpoints with per-layer MLP widths load automatically. |
@@ -356,14 +339,6 @@ python evaluation/eval_dream.py \
     --batch_size 16 --mc_num 128 \
     --output_path dream_30_ft_results.json
 ```
-
-```bash
-# tasks only, no perplexity
-python evaluation/eval_dream.py --model <path> --skip_ppl \
-    --tasks arc_easy winogrande piqa arc_challenge boolq gsm8k \
-    --output_path results.json
-```
-
 | Argument | Default | Description |
 |---|---|---|
 | `--model` | `Dream-org/Dream-v0-Base-7B` | HF id or local path. Shrunk checkpoints (per-layer `intermediate_sizes`) load automatically. |
@@ -387,10 +362,3 @@ python evaluation/eval_dream.py --model <path> --skip_ppl \
 | `--output_path` | none | JSON file for the results. |
 | `--log_level` | `INFO` | |
 
-### Notes for both evaluators
-
-- **Metrics:** multiple-choice tasks report accuracy. `gsm8k` reports exact match.
-- **Seeds:** lm-eval resets the seeds at the start of every call, and the evaluator runs one task per call. Tasks therefore do not share a random stream, but a given task is reproducible.
-- **Speed:** `gsm8k` is by far the slowest task (one question at a time, with many denoising steps per question). Use `--limit` for a quick check.
-- **Comparability:** perplexities are not comparable between LLaDA and Dream. They use different noise processes (Dream keeps BOS and EOS unmasked and uses a continuous-time schedule), different sequence lengths and different tokenizers. Compare within a model.
-- **Same settings, same numbers:** compare runs only when `--mc_num` and `--batch_size` match.
