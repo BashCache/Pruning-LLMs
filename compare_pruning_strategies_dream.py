@@ -784,15 +784,35 @@ def _restore_weights(model: nn.Module, snapshot: Dict[str, torch.Tensor]) -> Non
                 module.bias.data.copy_(snapshot[b_key].to(module.bias.device))
 
 
+def _is_output_head(name: str) -> bool:
+    """True for the vocabulary projection (Dream: `lm_head`)."""
+    return name == "lm_head" or name.endswith(".lm_head")
+
+
+def _is_attention_layer(name: str) -> bool:
+    """True for the q/k/v/o projections of an attention block."""
+    return _is_q_proj_layer(name) or _is_k_proj_layer(name) or _is_v_proj_layer(name) or _is_attn_out_layer(name)
+
+
 def _get_prunable_layers(
     model: nn.Module,
     layers_to_prune: List[str],
     layers_to_skip: List[str],
+    include_lm_head: bool = True,
+    include_attention: bool = True,
 ) -> List[Tuple[str, nn.Module]]:
-    """Return all Linear modules matching inclusion/exclusion patterns."""
+    """Return all Linear modules matching inclusion/exclusion patterns.
+
+    include_lm_head / include_attention default to True so other callers (e.g. the K-FAC
+    collector) still see every Linear; the pruning CLI passes its own values.
+    """
     prunable = []
     for name, module in model.named_modules():
         if not isinstance(module, nn.Linear):
+            continue
+        if not include_lm_head and _is_output_head(name):
+            continue
+        if not include_attention and _is_attention_layer(name):
             continue
         if layers_to_skip and any(skip in name for skip in layers_to_skip):
             continue
@@ -866,7 +886,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--coupling_mode", default="geometric", choices=["arithmetic", "geometric", "sum"],
                    help="Coupling mode for MLP.")
     p.add_argument("--attn_coupling_mode", default="head", choices=["head", "channel", "none"],
-                   help="Coupling mode for Attention layers (supports Dream GQA head-wise pruning).")
+                   help="Coupling mode for Attention layers (supports Dream GQA head-wise pruning). "
+                        "Only used together with --prune_attention.")
+    p.add_argument("--prune_attention", action=argparse.BooleanOptionalAction, default=True,
+                   help="Include the attention projections (q/k/v/o) in pruning, coupled per "
+                        "--attn_coupling_mode. Use --no-prune_attention to leave attention dense "
+                        "and prune MLP channels only.")
+    p.add_argument("--prune_lm_head", action="store_true", default=False,
+                   help="Include lm_head in pruning. Off by default: lm_head's per-token scores are orders of "
+                        "magnitude below MLP scores, so a global threshold would zero most vocabulary rows.")
     p.add_argument("--layers_to_prune", nargs="*", default=[],
                    help="Substring patterns of layer names to prune (empty = prune all prunable linear layers).")
     p.add_argument("--layers_to_skip", nargs="*", default=[],
@@ -952,6 +980,8 @@ def main() -> None:
         model,
         args.layers_to_prune or [],
         args.layers_to_skip or [],
+        include_lm_head=args.prune_lm_head,
+        include_attention=args.prune_attention,
     )
     expected_layer_names = {n for n, _ in prunable_layers}
 
@@ -1019,8 +1049,19 @@ def main() -> None:
         all_strategies = [s for s in all_strategies if s["name"] in selected_names]
 
     logger.info(f"  [5/7] Comparing {len(all_strategies)} pruning strategies …")
-    prunable_layers = _get_prunable_layers(model, args.layers_to_prune, args.layers_to_skip)
+    prunable_layers = _get_prunable_layers(
+        model,
+        args.layers_to_prune,
+        args.layers_to_skip,
+        include_lm_head=args.prune_lm_head,
+        include_attention=args.prune_attention,
+    )
     logger.info(f"    Prunable linear layers: {len(prunable_layers)}")
+    logger.info(
+        f"    Pruning scope: MLP channels"
+        f"{' + attention (' + args.attn_coupling_mode + ')' if args.prune_attention else ' only (attention left dense)'}"
+        f"{' + lm_head' if args.prune_lm_head else ', lm_head left dense'}"
+    )
 
     for idx, strategy in enumerate(all_strategies, 1):
         strat_name = strategy["name"]
