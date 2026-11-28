@@ -369,7 +369,8 @@ def main():
         if os.path.exists(rp):
             r = json.load(open(rp))
             prune_report = {k: r.get(k) for k in ("strategy", "attn_sparsity", "mlp_sparsity",
-                                                  "param_reduction_original_equiv", "block_mac_reduction")}
+                                                  "param_reduction_original_equiv", "block_mac_reduction",
+                                                  "finetune")}   # finetune: set by finetune_dit.py
         res = {
             "run_dir": run_dir, "fid": fid, "inception_score": is_mean, "inception_score_std": is_std,
             "precision": prec, "recall": rec, "pr_k": 3,
