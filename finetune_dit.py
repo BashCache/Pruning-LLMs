@@ -21,10 +21,15 @@ Distill    : optional, off by default (--kd_alpha 0).  With --kd_alpha a > 0:
              teacher = the unpruned base model on the same (x_t, t, label).  Keep it off for the
              main criterion comparison (plain fine-tuning interferes least with the comparison);
              if used, use it for every method.
-Training   : updates all remaining weights, AdamW (lr 1e-4 constant, wd 0, as DiT), bf16 autocast
+Training   : (--no_ema: plain fine-tuning, no EMA; the trained weights are exported.)
+             updates all remaining weights, AdamW (lr 1e-4 constant, wd 0, as DiT), bf16 autocast
              with fp32 master weights, grad accumulation to --global_batch, optional grad
              clipping.  EMA of the weights with warm-up decay min(--ema_decay, (1+k)/(10+k)):
              a fixed 0.9999 would still be ~80% the un-tuned weights after 2k steps.
+Pruned     : pruned weights are never updated.  prune_dit.py removes heads / channels physically
+             (they are not in the model); any weight that is exactly zero at load time (masked
+             pruning) is frozen at zero: its gradient is masked and the mask is re-applied after
+             every optimizer step.  The count is logged and stored in the finetune info.
 Fairness   : the data subset, seed, step count, batch, lr and loss are the same for every run, so
              the pruning criterion is the only thing that changes.  Noise / timesteps / label
              dropout for step k come from a generator seeded with f(seed, k), so runs see the same
@@ -39,7 +44,8 @@ Output (eval_dit.py loads these directly; nothing is written into the pruned run
         prune_report.json      copy of the pruned run's report (+ "finetune" info)
     <output_dir>/<store_mode>/<run_name>__<ft_tag>_work/
         train_state.pt         resume checkpoint (model, EMA, optimizer, step)
-        train_log.jsonl        loss terms, lr, grad norm, throughput, memory
+        train_log.jsonl        loss terms, lr, grad norm, throughput, memory (also to W&B with --wandb)
+        wandb_id.txt           W&B run id (--wandb), reused by --resume and eval_dit.py --wandb
         finetune_report.json   config, wall-clock time, peak memory
     with ft_tag = ft_{task|kd<a>}_n<per_class>_bs<global_batch>_lr<lr>_seed<seed>.
 
@@ -111,6 +117,8 @@ def parse_args():
     g.add_argument("--warmup_steps", type=int, default=0, help="linear lr warm-up")
     g.add_argument("--max_grad_norm", type=float, default=1.0, help="0 = no clipping")
     g.add_argument("--ema_decay", type=float, default=0.9999)
+    g.add_argument("--no_ema", action="store_true",
+                   help="plain fine-tuning: no EMA copy; the trained weights themselves are exported")
     g.add_argument("--label_dropout", type=float, default=0.1)
     g.add_argument("--no_vb", action="store_true",
                    help="drop the variance (VLB) term: only valid if you sample WITHOUT learned variance")
@@ -125,6 +133,13 @@ def parse_args():
     g.add_argument("--ckpt_every", type=int, default=1000, help="resume checkpoint interval")
     g.add_argument("--resume", action="store_true", help="continue from <work>/train_state.pt")
     g.add_argument("--log_every", type=int, default=50)
+
+    g = p.add_argument_group("Weights & Biases (optional)")
+    g.add_argument("--wandb", action="store_true", help="log training metrics to W&B")
+    g.add_argument("--wandb_project", default="dit-recovery")
+    g.add_argument("--wandb_entity", default=None)
+    g.add_argument("--wandb_name", default=None, help="default: <run_name>__<ft_tag>")
+    g.add_argument("--wandb_mode", default="online", choices=["online", "offline"])
     p.add_argument("--log_level", default="INFO")
     return p.parse_args()
 
@@ -201,6 +216,7 @@ class DiffusionLoss:
 def ft_tag(args) -> str:
     kd = f"kd{args.kd_alpha:g}" if args.kd_alpha > 0 else "task"
     vb = "_novb" if args.no_vb else ""
+    vb += "_noema" if args.no_ema else ""
     flip = "_noflip" if args.no_flip else ""
     return (f"ft_{kd}{vb}_n{args.per_class}{flip}_bs{args.global_batch}"
             f"_lr{args.lr:g}_seed{args.seed}")
@@ -247,6 +263,24 @@ def ema_update(ema, model, decay):
 #  Main                                                                      #
 # ======================================================================== #
 
+def init_wandb(args, work, default_name, config, job_type):
+    """W&B run tied to the work dir: the run id is kept in <work>/wandb_id.txt, so --resume
+    continues the same W&B run and eval_dit.py --wandb can attach FID/IS to it."""
+    if not args.wandb:
+        return None
+    import wandb
+    id_path = os.path.join(work, "wandb_id.txt")
+    if args.resume and os.path.exists(id_path):
+        run_id = open(id_path).read().strip()
+    else:
+        run_id = wandb.util.generate_id()
+        with open(id_path, "w") as f:
+            f.write(run_id)
+    return wandb.init(project=args.wandb_project, entity=args.wandb_entity,
+                      name=args.wandb_name or default_name, id=run_id, resume="allow",
+                      mode=args.wandb_mode, dir=work, config=config, job_type=job_type)
+
+
 def main():
     args = parse_args()
     logging.basicConfig(level=args.log_level.upper(),
@@ -279,13 +313,28 @@ def main():
         prm.requires_grad_(True)
     if args.grad_checkpointing:
         model.enable_gradient_checkpointing()
+    # Pruned weights must stay pruned.  Structured pruning (prune_dit.py) physically removes heads
+    # / channels, so they are not in the model at all; this mask additionally freezes every weight
+    # that is exactly zero at load time (masked / unstructured pruning), so fine-tuning only updates
+    # the surviving weights.  Gradients are masked before clipping and the mask is re-applied after
+    # every optimizer step (so AdamW / weight decay can never move a pruned weight off zero).
+    masks = {}
+    for name, prm in model.named_parameters():
+        if prm.dim() >= 2:
+            m = prm.detach() != 0
+            if not bool(m.all()):
+                masks[name] = m
+    mask_params = [(prm, masks[name]) for name, prm in model.named_parameters() if name in masks]
+    n_masked = sum(int((~m).sum()) for m in masks.values())
     null_class = model.config.num_embeds_ada_norm          # 1000
     n_lat = model.config.in_channels                       # 4 (output: 4 eps + 4 variance)
     learned_var = model.config.out_channels == 2 * n_lat
     use_vb = learned_var and not args.no_vb
-    ema = copy.deepcopy(model).eval()
-    for prm in ema.parameters():
-        prm.requires_grad_(False)
+    ema = None
+    if not args.no_ema:
+        ema = copy.deepcopy(model).eval()
+        for prm in ema.parameters():
+            prm.requires_grad_(False)
 
     teacher = None
     if args.kd_alpha > 0:
@@ -312,7 +361,8 @@ def main():
     if args.resume and os.path.exists(state_path):
         st = torch.load(state_path, map_location="cpu")
         model.load_state_dict(st["model"])
-        ema.load_state_dict(st["ema"])
+        if ema is not None:
+            ema.load_state_dict(st["ema"])
         opt.load_state_dict(st["opt"])
         step, epoch, pos, prev_seconds = st["step"], st["epoch"], st["pos"], st.get("seconds", 0.0)
         logger.info("resumed from %s at step %d", state_path, step)
@@ -329,16 +379,22 @@ def main():
                  "views": M, "flip": not args.no_flip, "data_seed": args.data_seed},
         "steps": args.steps, "global_batch": args.global_batch, "micro_batch": args.micro_batch,
         "lr": args.lr, "weight_decay": args.weight_decay, "warmup_steps": args.warmup_steps,
-        "max_grad_norm": args.max_grad_norm, "ema_decay": args.ema_decay,
-        "ema_warmup": "min(decay, (1+k)/(10+k))", "label_dropout": args.label_dropout,
+        "max_grad_norm": args.max_grad_norm,
+        "ema_decay": None if args.no_ema else args.ema_decay,
+        "ema_warmup": None if args.no_ema else "min(decay, (1+k)/(10+k))", "label_dropout": args.label_dropout,
         "seed": args.seed, "dtype": args.dtype, "params": n_params,
+        "pruned_weights_frozen": "structurally removed heads/channels are absent; "
+                                 "exact-zero weights masked (grad + post-step)",
+        "masked_zero_weights": n_masked, "masked_tensors": len(masks),
     }
     with open(os.path.join(work, "finetune_config.json"), "w") as f:
         json.dump({**ft_info, "args": vars(args)}, f, indent=1)
+    wb = init_wandb(args, work, f"{run_name}__{tag}", {**ft_info, "args": vars(args)},
+                    job_type="finetune")
     logger.info("student %s/%s: %.1fM params | data %d views | %d steps x %d (micro %d, accum %d) | "
-                "lr %g | vb %s | kd %g | out -> %s", store_mode, run_name, n_params / 1e6, M,
-                args.steps, args.global_batch, args.micro_batch, accum, args.lr, use_vb,
-                args.kd_alpha, root)
+                "lr %g | vb %s | kd %g | masked zero weights %d in %d tensors | out -> %s",
+                store_mode, run_name, n_params / 1e6, M, args.steps, args.global_batch,
+                args.micro_batch, accum, args.lr, use_vb, args.kd_alpha, n_masked, len(masks), root)
 
     def perm_for(ep):
         return torch.randperm(M, generator=torch.Generator().manual_seed(args.seed * 7919 + ep))
@@ -357,7 +413,7 @@ def main():
 
     def save_state():
         tmp = state_path + ".tmp"
-        torch.save({"model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),
+        torch.save({"model": model.state_dict(), "ema": ema.state_dict() if ema is not None else None, "opt": opt.state_dict(),
                     "step": step, "epoch": epoch, "pos": pos,
                     "seconds": prev_seconds + time.time() - t_start}, tmp)
         os.replace(tmp, state_path)
@@ -402,6 +458,9 @@ def main():
             run["vb"] += vb.mean().item() / accum
             run["kd"] += kd.item() / accum
 
+        for prm, m in mask_params:                         # no gradient into pruned weights
+            if prm.grad is not None:
+                prm.grad.mul_(m)
         if args.max_grad_norm > 0:
             gnorm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm))
         else:
@@ -410,8 +469,13 @@ def main():
         if not math.isfinite(gnorm):
             raise FloatingPointError(f"non-finite grad norm at step {step}")
         opt.step()
-        decay = min(args.ema_decay, (1 + step) / (10 + step))
-        ema_update(ema, model, decay)
+        with torch.no_grad():                              # pruned weights stay exactly zero
+            for prm, m in mask_params:
+                prm.mul_(m)
+        decay = None
+        if ema is not None:
+            decay = min(args.ema_decay, (1 + step) / (10 + step))
+            ema_update(ema, model, decay)
         step += 1
         n_since += 1
 
@@ -424,6 +488,9 @@ def main():
                                    if device.type == "cuda" else 0.0)}
             with open(log_path, "a") as f:
                 f.write(json.dumps(rec) + "\n")
+            if wb is not None:
+                wb.log({f"train/{k}": v for k, v in rec.items() if k != "step" and v is not None},
+                       step=step)
             logger.info("step %d/%d | loss %.4f (mse %.4f vb %.4f kd %.4f) | gnorm %.3f | %.0f img/s | "
                         "%.1f GB", step, args.steps, rec["loss"], rec["mse"], rec["vb"], rec["kd"],
                         gnorm, rec["img_per_s"], rec["peak_mem_gb"])
@@ -433,9 +500,11 @@ def main():
         if step in save_steps:
             info = {**ft_info, "step": step}
             base = os.path.join(root, f"{run_name}__{tag}_step{step}")
-            if args.save_weights in ("ema", "both"):
+            if args.no_ema:                                # plain fine-tuning: export trained weights
+                export(base, model.state_dict(), cfg, report, {**info, "weights": "raw (no EMA)"})
+            elif args.save_weights in ("ema", "both"):
                 export(base, ema.state_dict(), cfg, report, {**info, "weights": "ema"})
-            if args.save_weights in ("raw", "both"):
+            if not args.no_ema and args.save_weights in ("raw", "both"):
                 export(base + ("_raw" if args.save_weights == "both" else ""), model.state_dict(),
                        cfg, report, {**info, "weights": "raw"})
         if step % args.ckpt_every == 0 or step == args.steps:
@@ -449,6 +518,10 @@ def main():
     with open(os.path.join(work, "finetune_report.json"), "w") as f:
         json.dump(final, f, indent=1)
     logger.info("done: %d steps in %.1f h", args.steps, seconds / 3600)
+    if wb is not None:
+        wb.summary.update({"wall_clock_seconds": seconds,
+                           "peak_mem_gb": final["peak_mem_gb_this_session"]})
+        wb.finish()
 
 
 if __name__ == "__main__":

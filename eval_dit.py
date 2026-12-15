@@ -4,15 +4,19 @@ eval_dit.py
 FID / Inception Score of pruned DiT-XL/2-256 models (output of prune_dit.py).
 
 Generation : class-conditional, N images (default 10,000), classes balanced (N/1000 per class,
-             seeded shuffle), DiT's respaced DDPM sampler with learned-range variance.
+             seeded shuffle), DiT's respaced DDPM sampler with learned-range variance
+             (--sampler ddpm, default) or deterministic/stochastic DDIM (--sampler ddim,
+             --ddim_eta 0.0).
              --num_steps (default 250) timesteps taken with the SAME uniform grid / range as
              the K-FAC collection: get_timestep_schedule(250, 'uniform', t_min=0, T=1000)
              = [0, 4, 8, ..., 999].  CFG scale --cfg_scale (default 1.0 = no guidance,
              single forward pass), guidance on the 4 latent eps channels (diffusers' DiTPipeline),
-             variance taken from the conditional half.  bfloat16 autocast.
-Reference  : N real images sampled (seeded) from the ImageNet-1k TEST split (unlabeled, so used
-             only for Inception statistics).  Only the 1-4 parquet shards needed are read;
-             statistics are cached in <eval_dir>/ref and reused across runs.
+             variance taken from the conditional half (DDPM).  bfloat16 autocast.
+Reference  : Either (a) N real images sampled (seeded) from the ImageNet-1k TEST split
+             (--ref_source imagenet_test, default), cached in <eval_dir>/ref; or
+             (b) ADM's ImageNet-256 reference batch VIRTUAL_imagenet256_labeled.npz
+             (--ref_source adm, auto-downloaded if missing), using its precomputed mu/sigma
+             for FID and its 10k reference images (arr_0) for Precision/Recall.
 Storage    : everything this script writes goes under --eval_dir (default ./dit_eval):
              ref/ (reference statistics + features) and results/<store_mode>/<run_name>/
              (eval_*.json, eval_*_samples.png).  Nothing is written into the pruned run directories.
@@ -23,7 +27,7 @@ Metrics    : FID, Inception Score (10 splits), and improved Precision / Recall (
 Seeds      : --seed fixes class order, initial noise and per-step noise (generator per batch =
              f(seed, batch index)), reference sampling and VAE-free metrics.  Keep --batch_size
              fixed for exact reproducibility; every pruned model sees identical noise and labels.
-No unpruned/dense model is evaluated here.
+Pass --dense instead of --run_dir to evaluate the unpruned base model.
 
 Example:
     python eval_dit.py --run_dir ./dit_pruned/train_mix_p0.1/snr_clip_layer_sum_s0.3
@@ -54,22 +58,35 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 logger = logging.getLogger("eval_dit")
 VAE_SCALE = 0.18215
+ADM_REF_URL = (
+    "https://openaipublic.blob.core.windows.net/diffusion/jul-2021/"
+    "ref_batches/imagenet/256/VIRTUAL_imagenet256_labeled.npz"
+)
 
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    p.add_argument("--run_dir", required=True,
-                   help="comma list of pruned run directories (contain pruned_dit.pt)")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--run_dir",
+                     help="comma list of pruned run directories (contain pruned_dit.pt)")
+    src.add_argument("--dense", action="store_true",
+                     help="evaluate the unpruned base --vae_model DiT-XL/2-256 instead of a pruned run")
     p.add_argument("--device", default="cuda" if _CUDA_OK else "cpu")
     p.add_argument("--dtype", default="bfloat16", choices=["float32", "bfloat16"])
     p.add_argument("--seed", type=int, default=42)
 
     g = p.add_argument_group("Generation")
     g.add_argument("--num_samples", type=int, default=10000)
+    g.add_argument("--vae_chunk", type=int, default=25,
+                   help="images per VAE decode call (memory only; does not change samples)")
     g.add_argument("--batch_size", type=int, default=100,
                    help="images per sampling batch (keep fixed for exact reproducibility)")
     g.add_argument("--num_steps", type=int, default=250)
+    g.add_argument("--sampler", default="ddpm", choices=["ddpm", "ddim"],
+                   help="sampling algorithm: respaced DDPM (learned variance) or DDIM")
+    g.add_argument("--ddim_eta", type=float, default=0.0,
+                   help="DDIM stochasticity eta (0.0 = deterministic ODE; only for --sampler ddim)")
     g.add_argument("--t_min", type=int, default=0)
     g.add_argument("--total_timesteps", type=int, default=1000)
     g.add_argument("--cfg_scale", type=float, default=1.0,
@@ -78,7 +95,13 @@ def parse_args():
     g.add_argument("--save_grid", type=int, default=64, help="save a grid of the first N samples (0=off)")
 
     g = p.add_argument_group("Reference / metrics")
-    g.add_argument("--ref_samples", type=int, default=None, help="default: = --num_samples")
+    g.add_argument("--ref_source", default="imagenet_test", choices=["imagenet_test", "adm"],
+                   help="reference statistics source: 'imagenet_test' (10k/50k test split) or "
+                        "'adm' (VIRTUAL_imagenet256_labeled.npz)")
+    g.add_argument("--adm_ref", default=None,
+                   help="path to ADM VIRTUAL_imagenet256_labeled.npz "
+                        "(default <ref_cache>/VIRTUAL_imagenet256_labeled.npz; auto-downloaded if missing)")
+    g.add_argument("--ref_samples", type=int, default=None, help="default: = --num_samples (imagenet_test only)")
     g.add_argument("--eval_dir", default="./dit_eval",
                    help="all evaluation data goes here: <eval_dir>/ref (reference statistics) and "
                         "<eval_dir>/results/<store_mode>/<run_name>/ (metrics JSON + sample grid)")
@@ -88,6 +111,14 @@ def parse_args():
     g.add_argument("--ref_cache", default=None,
                    help="override for the reference-statistics directory (default <eval_dir>/ref)")
     g.add_argument("--feat_batch", type=int, default=250)
+
+    g = p.add_argument_group("Weights & Biases (optional)")
+    g.add_argument("--wandb", action="store_true",
+                   help="log metrics + sample grid to W&B; a model made by finetune_dit.py --wandb "
+                        "is attached to its training run, anything else gets its own eval run")
+    g.add_argument("--wandb_project", default="dit-recovery")
+    g.add_argument("--wandb_entity", default=None)
+    g.add_argument("--wandb_mode", default="online", choices=["online", "offline"])
     p.add_argument("--log_level", default="INFO")
     return p.parse_args()
 
@@ -159,6 +190,50 @@ def precision_recall(real: np.ndarray, fake: np.ndarray, k: int = 3, device="cpu
 
     rR, rF = radii(R), radii(Fk)
     return covered(Fk, R, rR), covered(R, Fk, rF)
+
+
+def build_adm_reference(adm_path: str, cache_dir: str, fe, device, feat_batch: int):
+    """Load ADM's VIRTUAL_imagenet256_labeled.npz (downloading if missing) and cache TF-Inception
+    features for precision/recall."""
+    if not os.path.exists(adm_path):
+        import urllib.request
+        os.makedirs(os.path.dirname(os.path.abspath(adm_path)), exist_ok=True)
+        tmp = adm_path + ".tmp"
+        logger.info("downloading ADM reference batch -> %s", adm_path)
+        urllib.request.urlretrieve(ADM_REF_URL, tmp)
+        os.replace(tmp, adm_path)
+
+    logger.info("loading ADM reference batch: %s", adm_path)
+    d = np.load(adm_path)
+    has_stats = "mu" in d.files and "sigma" in d.files
+    mu = d["mu"] if has_stats else None
+    sigma = d["sigma"] if has_stats else None
+
+    feats_cache = os.path.join(cache_dir, "adm_imagenet256_feats.npz")
+    feats = None
+    if os.path.exists(feats_cache):
+        fc = np.load(feats_cache)
+        if "feats" in fc.files:
+            feats = fc["feats"]
+            logger.info("loaded cached ADM reference features: %s (%d)", feats_cache, len(feats))
+
+    if feats is None and "arr_0" in d.files:
+        arr = d["arr_0"]
+        logger.info("extracting Inception features for ADM arr_0 (%d images)...", len(arr))
+        chunks = []
+        for i in range(0, len(arr), feat_batch):
+            x = torch.from_numpy(np.ascontiguousarray(arr[i:i + feat_batch])).permute(0, 3, 1, 2).contiguous()
+            chunks.append(inception_features(fe, x, device)[0])
+        feats = np.concatenate(chunks).astype(np.float32)
+        os.makedirs(cache_dir, exist_ok=True)
+        np.savez(feats_cache, feats=feats)
+        logger.info("saved ADM reference features: %s", feats_cache)
+
+    if not has_stats:
+        if feats is None:
+            raise ValueError(f"{adm_path} contains neither mu/sigma nor arr_0")
+        mu, sigma = feats.mean(0), np.cov(feats, rowvar=False)
+    return mu, sigma, feats
 
 
 # ======================================================================== #
@@ -248,16 +323,21 @@ def build_reference(n: int, seed: int, cache_dir: str, fe, device, feat_batch: i
 
 
 # ======================================================================== #
-#  Respaced DDPM sampler with learned-range variance (DiT / improved-DDPM)   #
+#  Respaced DDPM / DDIM samplers (DiT / improved-DDPM linear-beta schedule)  #
 # ======================================================================== #
+
+def _respaced_abars(timesteps, total_timesteps=1000):
+    betas = torch.linspace(1e-4, 0.02, total_timesteps, dtype=torch.float64)
+    abar_full = torch.cumprod(1 - betas, 0)
+    ts = list(timesteps)                                    # ascending original timesteps
+    ab = abar_full[ts]
+    prev = torch.cat([torch.ones(1, dtype=torch.float64), ab[:-1]])
+    return ts, ab, prev
+
 
 class RespacedDDPM:
     def __init__(self, timesteps, device, total_timesteps=1000):
-        betas = torch.linspace(1e-4, 0.02, total_timesteps, dtype=torch.float64)
-        abar_full = torch.cumprod(1 - betas, 0)
-        ts = list(timesteps)                                    # ascending original timesteps
-        ab = abar_full[ts]
-        prev = torch.cat([torch.ones(1, dtype=torch.float64), ab[:-1]])
+        ts, ab, prev = _respaced_abars(timesteps, total_timesteps)
         b = 1 - ab / prev
         pv = b * (1 - prev) / (1 - ab)
         f = lambda x: x.float().to(device)
@@ -278,6 +358,31 @@ class RespacedDDPM:
             return mean
         noise = torch.randn(x.shape, generator=gen, device=x.device, dtype=x.dtype)
         return mean + torch.exp(0.5 * log_var) * noise
+
+
+class RespacedDDIM:
+    """Respaced DDIM sampler (Song et al., 2020); eta=0.0 is the deterministic probability-flow ODE."""
+
+    def __init__(self, timesteps, device, total_timesteps=1000, eta=0.0):
+        ts, ab, prev = _respaced_abars(timesteps, total_timesteps)
+        sigma = eta * torch.sqrt((1 - prev) / (1 - ab) * (1 - ab / prev))
+        f = lambda x: x.float().to(device)
+        self.ts = ts
+        self.eta = eta
+        self.rec = f((1 / ab).sqrt())
+        self.recm1 = f((1 / ab - 1).sqrt())
+        self.sqrt_prev = f(prev.sqrt())
+        self.dir_coef = f(torch.clamp(1 - prev - sigma ** 2, min=0.0).sqrt())
+        self.sigma = f(sigma)
+
+    def step(self, i, x, eps, var_raw, gen):
+        del var_raw
+        pred_x0 = self.rec[i] * x - self.recm1[i] * eps            # no clipping (latent space)
+        mean = self.sqrt_prev[i] * pred_x0 + self.dir_coef[i] * eps
+        if i == 0 or self.eta == 0.0:
+            return mean
+        noise = torch.randn(x.shape, generator=gen, device=x.device, dtype=x.dtype)
+        return mean + self.sigma[i] * noise
 
 
 @torch.no_grad()
@@ -304,6 +409,31 @@ def sample_batch(model, sched, labels, gen, cfg_scale, null_class, amp, device):
 #  Main                                                                      #
 # ======================================================================== #
 
+def log_wandb(args, run_dir, res, grid_path):
+    """Attach eval metrics to the fine-tuning W&B run (found via <..>_work/wandb_id.txt next to
+    an exported <..>_step<K>[_raw] dir); otherwise start a separate eval run."""
+    import re
+    import wandb
+    m = re.match(r"(.*)_step(\d+)(_raw)?$", run_dir)
+    id_path = m and os.path.join(m.group(1) + "_work", "wandb_id.txt")
+    prefix = "eval" + (f"_step{m.group(2)}{m.group(3) or ''}" if m else "")
+    if id_path and os.path.exists(id_path):
+        run = wandb.init(project=args.wandb_project, entity=args.wandb_entity, mode=args.wandb_mode,
+                         id=open(id_path).read().strip(), resume="allow", dir=os.path.dirname(id_path))
+    else:
+        run = wandb.init(project=args.wandb_project, entity=args.wandb_entity, mode=args.wandb_mode,
+                         name=os.path.basename(run_dir) + "__eval", job_type="eval",
+                         dir=os.path.dirname(grid_path or res["results_dir"] + "/x"),
+                         config={k: v for k, v in res.items() if k not in ("fid", "inception_score",
+                                 "inception_score_std", "precision", "recall")})
+    metrics = {f"{prefix}/{k}": res[k] for k in ("fid", "inception_score", "inception_score_std",
+                                                 "precision", "recall", "num_generated")}
+    run.summary.update(metrics)
+    if grid_path and os.path.exists(grid_path):
+        run.log({f"{prefix}/samples": wandb.Image(grid_path)})
+    run.finish()
+
+
 def main():
     args = parse_args()
     logging.basicConfig(level=args.log_level.upper(),
@@ -313,33 +443,50 @@ def main():
     n_ref = args.ref_samples or args.num_samples
 
     from data.dit_calibration import get_timestep_schedule
-    from diffusers import AutoencoderKL
+    from diffusers import AutoencoderKL, DiTTransformer2DModel
     from methods.kfac_obd_dit import load_pruned_dit
 
     ts = get_timestep_schedule(args.num_steps, "uniform", args.t_min, args.total_timesteps)
-    logger.info("sampler: %d timesteps in [%d, %d]: %s ... %s | cfg=%g | N=%d | batch=%d | seed=%d",
-                len(ts), ts[0], ts[-1], ts[:4], ts[-3:], args.cfg_scale, args.num_samples,
-                args.batch_size, args.seed)
+    sampler_desc = args.sampler if args.sampler == "ddpm" else f"ddim(eta={args.ddim_eta:g})"
+    logger.info("sampler: %s | %d timesteps in [%d, %d]: %s ... %s | cfg=%g | N=%d | batch=%d | seed=%d | ref=%s",
+                sampler_desc, len(ts), ts[0], ts[-1], ts[:4], ts[-3:], args.cfg_scale, args.num_samples,
+                args.batch_size, args.seed, args.ref_source)
 
     fe = make_extractor(device)
     ref_cache = args.ref_cache or os.path.join(args.eval_dir, "ref")
-    mu_r, sig_r, feats_r = build_reference(n_ref, args.seed, ref_cache, fe, device, args.feat_batch,
-                                           test_dir=args.test_shards_dir)
+    if args.ref_source == "adm":
+        adm_path = args.adm_ref or os.path.join(ref_cache, "VIRTUAL_imagenet256_labeled.npz")
+        mu_r, sig_r, feats_r = build_adm_reference(adm_path, ref_cache, fe, device, args.feat_batch)
+        n_ref = len(feats_r) if feats_r is not None else None
+        ref_desc = f"ADM ({os.path.basename(adm_path)})"
+    else:
+        mu_r, sig_r, feats_r = build_reference(n_ref, args.seed, ref_cache, fe, device, args.feat_batch,
+                                               test_dir=args.test_shards_dir)
+        ref_desc = "ImageNet-1k test split (seeded random subset, unlabeled)"
 
     vae = AutoencoderKL.from_pretrained(args.vae_model, subfolder="vae").to(device).eval()
-    sched = RespacedDDPM(ts, device, args.total_timesteps)
+    if args.sampler == "ddim":
+        sched = RespacedDDIM(ts, device, args.total_timesteps, eta=args.ddim_eta)
+    else:
+        sched = RespacedDDPM(ts, device, args.total_timesteps)
 
     # class-balanced labels, seeded shuffle
     labels_all = np.arange(args.num_samples) % 1000
     np.random.RandomState(args.seed).shuffle(labels_all)
     labels_all = torch.from_numpy(labels_all).long()
 
-    for run_dir in [r.strip() for r in args.run_dir.split(",")]:
+    targets = ["dense"] if args.dense else [r.strip() for r in args.run_dir.split(",")]
+    for run_dir in targets:
         t0 = time.time()
-        model = load_pruned_dit(run_dir, device="cpu").to(device).eval()
+        if args.dense:
+            model = DiTTransformer2DModel.from_pretrained(args.vae_model, subfolder="transformer").to(device).eval()
+            label_tag = f"dense:{args.vae_model}"
+        else:
+            model = load_pruned_dit(run_dir, device="cpu").to(device).eval()
+            label_tag = run_dir
         null_class = model.config.num_embeds_ada_norm
         n_params = sum(p.numel() for p in model.parameters())
-        logger.info("[%s] pruned model loaded: %.1fM params (diffusers count)", run_dir, n_params / 1e6)
+        logger.info("[%s] model loaded: %.1fM params (diffusers count)", label_tag, n_params / 1e6)
 
         feats, logits, grid = [], [], []
         n_batches = math.ceil(args.num_samples / args.batch_size)
@@ -348,7 +495,10 @@ def main():
             gen = torch.Generator(device=device).manual_seed(args.seed * 1_000_003 + bi)
             z = sample_batch(model, sched, lab, gen, args.cfg_scale, null_class, amp, device)
             with torch.no_grad():
-                img = vae.decode(z / VAE_SCALE).sample
+                # decode in chunks: a full 100-image VAE decode needs ~6 GB at once; the
+                # result is identical (decode is deterministic), only peak memory changes
+                img = torch.cat([vae.decode(zc / VAE_SCALE).sample
+                                 for zc in z.split(args.vae_chunk)])
             img = ((img + 1) / 2).clamp(0, 1).mul(255).round().to(torch.uint8)
             if args.save_grid and sum(len(g) for g in grid) < args.save_grid:
                 grid.append(img.cpu())
@@ -362,29 +512,40 @@ def main():
         mu_g, sig_g = F.mean(0), np.cov(F, rowvar=False)
         fid = fid_from_stats(mu_g, sig_g, mu_r, sig_r)
         is_mean, is_std = inception_score(L)
-        prec, rec = precision_recall(feats_r, F, k=3, device=device)
+        prec, rec = (precision_recall(feats_r, F, k=3, device=device)
+                     if feats_r is not None else (float("nan"), float("nan")))
 
         prune_report = {}
-        rp = os.path.join(run_dir, "prune_report.json")
-        if os.path.exists(rp):
+        rp = None if args.dense else os.path.join(run_dir, "prune_report.json")
+        if rp and os.path.exists(rp):
             r = json.load(open(rp))
             prune_report = {k: r.get(k) for k in ("strategy", "attn_sparsity", "mlp_sparsity",
                                                   "param_reduction_original_equiv", "block_mac_reduction",
                                                   "finetune")}   # finetune: set by finetune_dit.py
         res = {
-            "run_dir": run_dir, "fid": fid, "inception_score": is_mean, "inception_score_std": is_std,
+            "run_dir": label_tag, "fid": fid, "inception_score": is_mean, "inception_score_std": is_std,
             "precision": prec, "recall": rec, "pr_k": 3,
             "num_generated": len(F), "num_reference": n_ref,
-            "reference": "ImageNet-1k test split (seeded random subset, unlabeled)",
+            "ref_source": args.ref_source,
+            "reference": ref_desc,
+            "sampler": args.sampler, "ddim_eta": args.ddim_eta if args.sampler == "ddim" else None,
             "num_steps": len(ts), "timestep_range": [ts[0], ts[-1]], "cfg_scale": args.cfg_scale,
             "seed": args.seed, "batch_size": args.batch_size, "dtype": args.dtype,
             "params_diffusers": n_params, "prune": prune_report,
             "eval_seconds": time.time() - t0,
         }
-        tag = f"eval_n{len(F)}_steps{len(ts)}_cfg{args.cfg_scale:g}_seed{args.seed}"
-        rd = os.path.normpath(run_dir)
-        out_dir = os.path.join(args.eval_dir, "results",
-                               os.path.basename(os.path.dirname(rd)), os.path.basename(rd))
+        s_tag = "" if args.sampler == "ddpm" else (
+            "_ddim" + (f"_eta{args.ddim_eta:g}" if args.ddim_eta != 0.0 else "")
+        )
+        r_tag = "_adm" if args.ref_source == "adm" else ""
+        tag = f"eval_n{len(F)}_steps{len(ts)}{s_tag}_cfg{args.cfg_scale:g}{r_tag}_seed{args.seed}"
+        if args.dense:
+            rd = "dense"
+            out_dir = os.path.join(args.eval_dir, "results", "dense", os.path.basename(args.vae_model))
+        else:
+            rd = os.path.normpath(run_dir)
+            out_dir = os.path.join(args.eval_dir, "results",
+                                   os.path.basename(os.path.dirname(rd)), os.path.basename(rd))
         os.makedirs(out_dir, exist_ok=True)
         res["results_dir"] = out_dir
         with open(os.path.join(out_dir, tag + ".json"), "w") as f:
@@ -393,8 +554,10 @@ def main():
             from torchvision.utils import save_image
             g = torch.cat(grid)[:args.save_grid].float() / 255
             save_image(g, os.path.join(out_dir, tag + "_samples.png"), nrow=8, padding=1)
+        if args.wandb:
+            log_wandb(args, rd, res, os.path.join(out_dir, tag + "_samples.png") if grid else None)
         logger.info("[%s] FID = %.3f | IS = %.3f +- %.3f | precision = %.4f | recall = %.4f | N=%d | %.0fs",
-                    run_dir, fid, is_mean, is_std, prec, rec, len(F), res["eval_seconds"])
+                    label_tag, fid, is_mean, is_std, prec, rec, len(F), res["eval_seconds"])
         del model
         if device.type == "cuda":
             torch.cuda.empty_cache()
