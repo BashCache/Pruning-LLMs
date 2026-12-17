@@ -12,7 +12,10 @@ import lm_eval
 
 logger = logging.getLogger(__name__)
 
-BUILTIN_FEWSHOT_TASKS = ("gsm8k",)
+# Tasks run with the few-shot count from their own lm-eval config (gsm8k: 5, tinyGSM8k: 5); all others are zero-shot.
+BUILTIN_FEWSHOT_TASKS = ("gsm8k", "tinyGSM8k")
+# Tasks that execute model-generated code (needs confirm_run_unsafe_code and HF_ALLOW_CODE_EVAL=1).
+UNSAFE_CODE_TASKS = ("humaneval",)
 
 def _num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
@@ -67,6 +70,9 @@ def evaluate_tasks(model, tasks: List[str], limit: Optional[int] = None, model_a
         if not group:
             continue
         kw = dict(model=model, tasks=group, num_fewshot=shots, limit=limit, log_samples=log_samples)
+        if any(t in UNSAFE_CODE_TASKS for t in group):
+            os.environ["HF_ALLOW_CODE_EVAL"] = "1"
+            kw["confirm_run_unsafe_code"] = True
         if model_args is not None:
             kw["model_args"] = model_args
         res = simple_evaluate(**kw)
