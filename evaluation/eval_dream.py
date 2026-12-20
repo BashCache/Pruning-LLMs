@@ -547,6 +547,8 @@ def build_parser() -> argparse.ArgumentParser:
                           "(so 1.0 = off, and 0.5 would silently do nothing).  s = 1.5 equals LLaDA's --cfg 0.5.  "
                           "Applies to log-likelihood tasks only: Dream generation (gsm8k) does not use it.")
     lme.add_argument("--output_path", default=None, metavar="PATH", help="Save lm-eval result JSON here.")
+    p.add_argument("--results_json", default=None, metavar="PATH",
+                   help="Also save the flat summary (perplexities + task metrics) as JSON here.")
 
     p.add_argument("--log_level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return p
@@ -581,7 +583,8 @@ def main(argv: Optional[List[str]] = None) -> dict:
         )
 
     # ── lm-eval tasks ─────────────────────────────────────────────────── #
-    if args.tasks:
+    clean_tasks = [t for t in (args.tasks or []) if t.lower() not in ("none", "null", "")]
+    if clean_tasks:
         lm = DreamLM(
             model=model, tokenizer=tokenizer, batch_size=args.batch_size, mc_num=args.mc_num,
             device=args.device, add_bos_token=not args.no_add_bos_token, max_length=args.max_length,
@@ -589,7 +592,12 @@ def main(argv: Optional[List[str]] = None) -> dict:
             classifier_free_guidance=args.cfg, diffusion_steps=args.steps, gen_length=args.gen_length,
             gen_alg=args.gen_alg,
         )
-        evaluate_tasks_each(lm, args.tasks, limit=args.limit, output_path=args.output_path, results=results)
+        evaluate_tasks_each(lm, clean_tasks, limit=args.limit, output_path=args.output_path, results=results)
+
+    if args.results_json:
+        os.makedirs(os.path.dirname(os.path.abspath(args.results_json)), exist_ok=True)
+        with open(args.results_json, "w") as f:
+            json.dump(results, f, indent=2)
 
     print("\n" + "=" * 60)
     print("Evaluation Summary")

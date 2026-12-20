@@ -437,6 +437,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Limit the number of examples evaluated per task (for debugging)")
     lme.add_argument("--output_path",    default=None, metavar="PATH",
                      help="Save lm-eval result JSON here.")
+    p.add_argument("--results_json", default=None, metavar="PATH",
+                   help="Also save the flat summary (perplexities + task metrics) as JSON here.")
 
     p.add_argument("--log_level", default="INFO",
                    choices=["DEBUG", "INFO", "WARNING", "ERROR"])
@@ -483,6 +485,11 @@ def main():
             steps=args.steps, gen_length=args.gen_length, block_length=args.block_length, remasking=args.remasking,
         )
         evaluate_tasks_each(lm, clean_tasks, limit=args.limit, output_path=args.output_path, results=results)
+
+    if args.results_json:
+        os.makedirs(os.path.dirname(os.path.abspath(args.results_json)), exist_ok=True)
+        with open(args.results_json, "w") as f:
+            json.dump(results, f, indent=2)
 
     # ── Summary ─────────────────────────────────────────────────────── #
     print("\n" + "=" * 60)
