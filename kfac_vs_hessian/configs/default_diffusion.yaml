@@ -1,0 +1,72 @@
+# Default study configuration for KFAC vs. Hessian approximation experiments.
+# Working assumption: discrete diffusion language model (LLaDA-8B / Dream-7B).
+# Set is_diffusion: false to drop timestep experiments (Exp 4 and Exp 5).
+
+study_name: kfac_vs_hessian_study
+seed: 42
+seeds: [42, 123, 456]
+
+model:
+  name_or_path: "GSAI-ML/LLaDA-8B-Base"
+  is_diffusion: true
+  dtype: "float32"
+  device: "cuda"
+  attn_implementation: "eager"  # Must support double backward for exact HVP
+  disable_dropout: true
+  mask_token_id: null           # Auto-resolved from model/tokenizer config
+  total_timesteps: 1000
+  shift_logits: false           # Set true for Dream-style shifted logits
+
+data:
+  cal_dataset: "c4"
+  downstream_tasks: ["arc_easy", "arc_challenge", "piqa", "winogrande", "boolq"]
+  cal_samples: 128
+  val_samples: 32
+  eval_samples: 64
+  seq_len: 512
+  batch_size: 1
+  cal_sample_sweep: [8, 16, 32, 64, 128]
+
+layers:
+  # Representative layer patterns; empty list selects all Linear layers
+  in_scope:
+    - "blocks.0.attn_out"
+    - "blocks.0.ff_out"
+    - "blocks.15.attn_out"
+    - "blocks.15.ff_out"
+  exclude_patterns: ["lm_head", "transformer.ff_out", "wte", "embed"]
+  explicit_hessian_max_params: 5000
+
+curvature:
+  reduction: "mean"
+  token_convention: "per_token"  # Only valid value: per-batch Hessian scale, batches weighted uniformly (curvature/base.py)
+  damping_alphas: [1.0e-4, 1.0e-3, 1.0e-2, 1.0e-1, 1.0]
+  default_alpha: 1.0e-2         # Used when the validation sweep is flat (lambda-insensitive saliency)
+  obd_hutchinson_probes: 32
+  kfac_use_sampled_labels: true # Sample y ~ p_theta(.|x) for Fisher (KFAC, DiagFisher)
+  inv_diag_probes: 256         # Hutchinson probes for the timestep-mixture inverse diagonal (Exp 5)
+
+pruning:
+  sparsity_levels: [0.1, 0.2, 0.3, 0.5]
+  default_sparsity: 0.3
+
+timestep_experiments:
+  num_bins: 4                   # Bins over [1, total_timesteps]
+  timesteps_per_bin: 4
+  weighting_rule: "snr"         # Fixed pre-specified rule: "snr" | "inv_linear" | "log_decay"
+
+recovery:                       # Full-weight masked fine-tuning of the pruned blocks only (no LoRA); data = calibration batches
+  steps: 100
+  lr: 1.0e-4
+
+output_dir: "kfac_vs_hessian/results"
+
+# Downstream zero-shot accuracy (Exp 3). Diffusion models are scored by Monte-Carlo ELBO
+# multiple choice: LLaDA via evaluation/eval_diffusion.py, shifted-logit models
+# (model.shift_logits: true, e.g. Dream) via evaluation/eval_dream.py. limit subsamples each task to its first N
+# examples; set to null for full tasks. mc_num must be divisible by batch_size.
+downstream:
+  limit: 200
+  batch_size: 16
+  mc_num: 32
+  cfg: 0.0
