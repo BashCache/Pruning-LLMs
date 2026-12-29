@@ -31,7 +31,19 @@ module load cuda-12.1.0-gcc-11.2.0-s5o57xp       # CUDA 12.1 — use for all GPU
 module load anaconda3-2022.05-gcc-11.2.0-od5lltp  # Anaconda — use for conda/pip envs
 
 # ── Repo & runtime setup ──
-cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+if [[ -n "${SLURM_SUBMIT_DIR:-}" ]]; then
+    if [[ -d "$SLURM_SUBMIT_DIR/kfac_vs_hessian" ]]; then
+        REPO_DIR="$SLURM_SUBMIT_DIR"
+    elif [[ "$(basename "$SLURM_SUBMIT_DIR")" == "kfac_vs_hessian" && -d "$(dirname "$SLURM_SUBMIT_DIR")/kfac_vs_hessian" ]]; then
+        REPO_DIR="$(dirname "$SLURM_SUBMIT_DIR")"
+    else
+        echo "ERROR: Submit from Pruning-LLMs/ or Pruning-LLMs/kfac_vs_hessian/; got SLURM_SUBMIT_DIR=$SLURM_SUBMIT_DIR" >&2
+        exit 1
+    fi
+else
+    REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+fi
+cd "$REPO_DIR"
 export PYTHONPATH="${PWD}:${PYTHONPATH:-}"
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export OMP_NUM_THREADS=4
